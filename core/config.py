@@ -38,6 +38,7 @@ COLORS_DARK = {
     'highlight': '#ffd700',
     'success': '#28a745',
     'warning': '#ffc107',
+    'warning_text': '#ffc107',   # warning dùng làm màu chữ (dark: cùng giá trị)
     'danger': '#dc3545',
     'search_match': '#00ced1',
     'search_current': '#ff4500',
@@ -54,9 +55,10 @@ COLORS_LIGHT = {
     'bg_card': '#ffffff',          # cards/panels nổi lên
     'bg_elevated': '#f5f7fa',      # input/elevated subtle
     'bg_input': '#ffffff',         # input fields trắng, dựa vào border
-    # Text (AAA primary, AA secondary)
+    # Text (AAA primary, AAA secondary — secondary đậm hơn slate-600 vì label
+    # 13px "giải thích chức năng" với #5b6776 cũ bị chìm trên nền #eef1f5)
     'text_primary': '#1f2937',     # slate-800, 12.6:1 trên trắng
-    'text_secondary': '#5b6776',   # slate-600, 5.9:1 trên trắng
+    'text_secondary': '#3f4a58',   # slate đậm hơn, ~7.9:1 trên page #eef1f5
     'text_dark': '#1f2937',        # text trên nền vàng (highlight/warning)
     # Brand
     'accent': '#0b66d8',           # blue, 5.4:1 trên trắng (text + bg ok)
@@ -68,6 +70,7 @@ COLORS_LIGHT = {
     'highlight': '#fcd34d',        # amber-300 bg với text_dark = 9.4:1
     'success': '#15803d',          # green-700, text 5.7:1 / bg+white 5.0:1
     'warning': '#d97706',          # amber-600, text 4.5:1 / bg+text_dark 5.1:1
+    'warning_text': '#b45309',     # amber-700 — warning làm màu CHỮ trên nền sáng
     'danger': '#b91c1c',           # red-700, text 6.7:1 / bg+white 6.4:1
     # Search highlights (giữ saturated, đảm bảo text_dark đọc được)
     'search_match': '#a5f3fc',     # cyan-200 bg + text_dark = 13:1

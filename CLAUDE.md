@@ -33,6 +33,10 @@ git tag v2.2.0 -m "Description"                    # Release → build ra "2.2.0
 - `core/speaker_diarization_pure_ort.py` — Pyannote Community-1 (ResNet34+PLDA+VBx)
 - `core/speaker_diarization_senko_campp.py` — Senko CAM++ 192-dim (spectral/UMAP+HDBSCAN)
 - `core/speaker_diarization_senko_campp_optimized.py` — Senko optimized (batch, 2.5x faster)
+- `core/speaker_profile.py` — Hồ sơ giọng nói `data/speakers.db` (CAM++ 192-dim, cosine
+  mean top-5 + threshold/margin, journal mặc định KHÔNG WAL để chép file được, backup API)
+- `core/speaker_enroll.py` — Chọn cửa sổ mẫu giữa lượt nói + trích CAM++ ngay sau
+  diarization (trong worker, trước `del audio`; opt-in qua `config["speaker_profiles"]`)
 - `core/punctuation_restorer_improved.py` — ViBERT-capu (ONNX) dấu câu
 - `core/version.py` — Auto-version từ git tags → VERSION file
 
@@ -79,6 +83,10 @@ git tag v2.2.0 -m "Description"                    # Release → build ra "2.2.0
 ## Conventions
 
 - Test/benchmark/experiment files → `temp/` (không commit)
+- Hồ sơ giọng nói: chỉ Desktop bật (`[Speakers]` trong config.ini; `auto_label=True`
+  mặc định — tự điền tên người đã lưu; nếu nhận thấy gán sai, hạ ngưỡng/thắt margin
+  hoặc đặt `auto_label=False` rồi dùng nút "🔗 Nhận diện tên"). Web/Live
+  không truyền `speaker_profiles` vào pipeline → không bao giờ đụng speakers.db
 - Desktop: i5-12400/8GB, ưu tiên không tràn RAM, save_ram=True mặc định
 - Web: 20vCPU/32GB, có summarizer Gemma 4 E2B
 - Emoji OK trong PyQt6 UI

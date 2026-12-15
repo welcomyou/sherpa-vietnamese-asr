@@ -20,7 +20,9 @@ from core.utils import normalize_vietnamese
 from core.asr_json import serialize_segments, deserialize_segments, load_asr_json, save_asr_json as _save_asr_json_file, deserialize_overlap_segments
 from common import (DragDropLabel, SearchWidget, ClickableTextEdit,
                     SpeakerRenameDialog, SplitSpeakerDialog, SpeakerDiarizationThread,
-                    TranscriberThread, show_missing_model_dialog)
+                    SpeakerProfilesDialog,
+                    TranscriberThread, show_missing_model_dialog,
+                    qss_checkbox, speaker_theme_color, remember_recording_file)
 
 DIARIZATION_AVAILABLE = is_diarization_available()
 SPEAKER_EMBEDDING_MODELS = get_speaker_embedding_models()
@@ -57,6 +59,29 @@ class FastJSONLoadThread(QThread):
             import traceback
             traceback.print_exc()
             self.error_occurred.emit(str(e))
+
+class SpeakerSamplePrepareThread(QThread):
+    """Chuẩn bị mẫu giọng nền cho file mở lại / sau khi phân đoạn lại.
+
+    Đọc WAV 16kHz từ playback cache rồi trích CAM++ — UI không bao giờ chờ:
+    đổi tên vẫn nhận ngay, trạng thái "đã nhớ giọng" cập nhật khi worker xong.
+    """
+    samples_ready = pyqtSignal(object)   # samples: {speaker_id: [(emb, t0, t1), ...]}
+
+    def __init__(self, wav_path, segments, parent=None):
+        super().__init__(parent)
+        self.wav_path = wav_path
+        self.segments = list(segments or [])
+
+    def run(self):
+        samples = {}
+        try:
+            from core.speaker_enroll import extract_speaker_samples, load_audio_16k
+            audio = load_audio_16k(self.wav_path)
+            samples = extract_speaker_samples(audio, self.segments, None) or {}
+        except Exception as e:
+            print(f"[SpeakerProfile] prepare failed: {e}")
+        self.samples_ready.emit(samples)
 
 class BackgroundAudioConvertThread(QThread):
     finished_converting = pyqtSignal(str) # -> Trả về đường dẫn file wav 16kHz mono
@@ -259,6 +284,16 @@ class FileProcessingTab(QWidget):
         self._speaker_undo_stack = []
         self._speaker_redo_stack = []
         self._speaker_history_limit = 100
+
+        # Hồ sơ giọng nói (speakers.db) — cache vector trong RAM theo speaker_id
+        self._spk_sample_cache = {}          # {speaker_id: [(emb, t0, t1), ...]}
+        self.speaker_matches = {}            # {speaker_id: {status, suggestion, score}}
+        self.speaker_profile_recording_id = None
+        self._profile_prepare_thread = None  # QThread chuẩn bị mẫu nền (file cũ)
+        self._speaker_window_extract_thread = None  # QThread trích mẫu 1 người
+        self._speaker_window_extract_ids = set()    # các speaker đang trích nền
+        self._open_rename_dialog = None      # dialog rename đang mở (nếu có)
+        self._pending_force_match = False    # nút "🔗 Nhận diện tên" đang chờ worker
         
         # JSON load flag
         self.loaded_from_json = False
@@ -350,6 +385,9 @@ class FileProcessingTab(QWidget):
         self._speaker_redo_stack.append(self._speaker_edit_snapshot())
         state = self._speaker_undo_stack.pop()
         self._restore_speaker_edit_state(state, mark_dirty=True)
+        pw = state.get('profile_write')
+        if pw:
+            self._revert_profile_write(pw, undo=True)
 
     def redo_speaker_edit(self):
         if not self._speaker_redo_stack:
@@ -357,6 +395,26 @@ class FileProcessingTab(QWidget):
         self._speaker_undo_stack.append(self._speaker_edit_snapshot())
         state = self._speaker_redo_stack.pop()
         self._restore_speaker_edit_state(state, mark_dirty=True)
+        pw = state.get('profile_write')
+        if pw:
+            self._revert_profile_write(pw, undo=False)
+
+    def _revert_profile_write(self, profile_write, undo=True):
+        """Gỡ đúng các mẫu vừa ghi khi hoàn tác gán nhầm (và thêm lại khi redo).
+
+        profile_write: {profile_id, speaker_name, row_ids, payloads, recording_id, db_path}
+        """
+        try:
+            from core.speaker_profile import get_profile_db
+            db = get_profile_db(profile_write.get("db_path"))
+            if undo:
+                db.remove_sample_ids(profile_write.get("row_ids") or [])
+                print(f"[SpeakerProfile] Undo: gỡ {len(profile_write.get('row_ids') or [])} mẫu "
+                      f"khỏi hồ sơ '{profile_write.get('speaker_name')}'")
+            elif db.writable:
+                db.add_samples(profile_write["profile_id"], profile_write.get("payloads") or [])
+        except Exception as e:
+            print(f"[SpeakerProfile] revert profile write failed: {e}")
     
     def init_ui(self):
         layout = QVBoxLayout(self)
@@ -454,29 +512,7 @@ class FileProcessingTab(QWidget):
                 color: {COLORS['text_primary']};
                 selection-background-color: {COLORS['accent']};
             }}
-            QCheckBox {{
-                color: {COLORS['text_secondary']};
-                border: none;
-                spacing: 6px;
-            }}
-            QCheckBox::indicator {{
-                width: 14px;
-                height: 14px;
-                border: 1.5px solid {COLORS['border_light']};
-                border-radius: 3px;
-                background-color: {COLORS['bg_input']};
-            }}
-            QCheckBox::indicator:hover {{
-                border-color: {COLORS['accent']};
-            }}
-            QCheckBox::indicator:checked {{
-                background-color: {COLORS['accent']};
-                border-color: {COLORS['accent']};
-            }}
-            QCheckBox::indicator:disabled {{
-                background-color: {COLORS['bg_dark']};
-                border-color: {COLORS['border']};
-            }}
+            {qss_checkbox()}
         """)
 
         form_config = QFormLayout(self.config_content)
@@ -618,12 +654,58 @@ class FileProcessingTab(QWidget):
         
 
         # Speaker Diarization
+        # Style dùng chung cho các nút nhỏ trong nhóm người nói
+        speaker_btn_style = f"""
+            QPushButton {{
+                background-color: {COLORS['bg_input']};
+                color: {COLORS['text_primary']};
+                font-size: 11px;
+                padding: 4px 8px;
+                border: 1px solid {COLORS['border']};
+                border-radius: 4px;
+            }}
+            QPushButton:hover {{
+                background-color: {COLORS['bg_card']};
+                color: {COLORS['text_primary']};
+                border-color: {COLORS['accent']};
+            }}
+            QPushButton:disabled {{
+                background-color: {COLORS['bg_input']};
+                color: {COLORS['text_secondary']};
+                border-color: {COLORS['border']};
+            }}
+        """
+
         self.check_speaker_diarization = QCheckBox("Phân tách người nói (nếu biết và chỉ định trước số người nói, kết quả sẽ chính xác hơn)")
         self.check_speaker_diarization.setChecked(False)
         self.check_speaker_diarization.setEnabled(DIARIZATION_AVAILABLE)
         self.check_speaker_diarization.setToolTip("Tự động phân biệt các Người nói khác nhau trong file âm thanh")
         self.check_speaker_diarization.stateChanged.connect(self.on_speaker_diarization_changed)
-        form_config.addRow(self.check_speaker_diarization)
+
+        # Quản lý hồ sơ giọng nói đã lưu (speakers.db) — đặt cùng hàng checkbox,
+        # đẩy hẳn sang phải để khỏi chìm dưới cùng (yêu cầu UX)
+        self.btn_speaker_profiles = QPushButton("👤 Hồ sơ")
+        self.btn_speaker_profiles.setStyleSheet(speaker_btn_style)
+        self.btn_speaker_profiles.setToolTip(
+            "Hồ sơ giọng nói đã lưu (speakers.db):\n"
+            "• Xem/đổi tên/xóa người nói đã nhớ giọng\n"
+            "• Xuất speakers.db sang máy hoặc thư mục khác")
+        self.btn_speaker_profiles.clicked.connect(self.open_speaker_profiles)
+
+        # Nút lệnh: nhận diện tên người nói hiện tại theo hồ sơ đã lưu
+        self.btn_apply_profiles = QPushButton("🔗 Nhận diện tên")
+        self.btn_apply_profiles.setStyleSheet(speaker_btn_style)
+        self.btn_apply_profiles.setToolTip(
+            "So khớp Người nói 1/2/3 hiện tại với hồ sơ giọng đã lưu trong speakers.db\n"
+            "và điền tên cho những người khớp chắc (ngưỡng + khoảng cách với người\n"
+            "thứ hai). Dùng sau khi phân đoạn lại hoặc mở file cũ.")
+        self.btn_apply_profiles.clicked.connect(self.apply_speaker_profiles)
+
+        diarization_row = QHBoxLayout()
+        diarization_row.addWidget(self.check_speaker_diarization, stretch=1)
+        diarization_row.addWidget(self.btn_speaker_profiles)
+        diarization_row.addWidget(self.btn_apply_profiles)
+        form_config.addRow(diarization_row)
         
         # Number of speakers
         self.spin_num_speakers = QComboBox()
@@ -675,29 +757,10 @@ class FileProcessingTab(QWidget):
         self.combo_speaker_model.currentIndexChanged.connect(self.on_speaker_model_changed)
         
         self.btn_rerun_diarization = QPushButton("Phân đoạn lại")
-        self.btn_rerun_diarization.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {COLORS['bg_input']};
-                color: {COLORS['text_primary']};
-                font-size: 11px;
-                padding: 4px 8px;
-                border: 1px solid {COLORS['border']};
-                border-radius: 4px;
-            }}
-            QPushButton:hover {{
-                background-color: {COLORS['bg_card']};
-                color: {COLORS['text_primary']};
-                border-color: {COLORS['accent']};
-            }}
-            QPushButton:disabled {{
-                background-color: {COLORS['bg_input']};
-                color: {COLORS['text_secondary']};
-                border-color: {COLORS['border']};
-            }}
-        """)
+        self.btn_rerun_diarization.setStyleSheet(speaker_btn_style)
         self.btn_rerun_diarization.setEnabled(False)
         self.btn_rerun_diarization.clicked.connect(self.rerun_speaker_diarization)
-        
+
         embedding_layout.addWidget(self.combo_speaker_model, stretch=1)
         embedding_layout.addWidget(self.btn_rerun_diarization)
 
@@ -1241,6 +1304,9 @@ class FileProcessingTab(QWidget):
         if getattr(self, '_bg_audio_thread', None) == thread:
             self._bg_audio_thread = None
 
+        # Audio 16kHz vừa sẵn sàng (set_file) → chuẩn bị mẫu hồ sơ nền nếu cần
+        self._maybe_prepare_profile_samples()
+
     def _on_json_load_progress(self, percentage, msg, thread=None):
         if thread and thread != getattr(self, '_json_load_thread', None):
             return
@@ -1475,7 +1541,7 @@ class FileProcessingTab(QWidget):
                 display_name = current_speaker
             display_name_safe = display_name.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
 
-            spk_color = self.speaker_colors.get(speaker_id_str, COLORS['accent'])
+            spk_color = speaker_theme_color(self.speaker_colors.get(speaker_id_str, COLORS['accent']))
             html_content = f"<div style='padding: 4px 10px; background-color: {COLORS['bg_elevated']}; border-left: 3px solid {spk_color}; border-radius: 0 4px 4px 0;'>"
 
             if self.check_show_speaker_labels.isChecked():
@@ -1587,7 +1653,49 @@ class FileProcessingTab(QWidget):
             and str(execution_provider or "cpu").lower() in ("cpu", "none", "off"),
             "preprocess_rms_normalize": self.check_rms_normalize.isChecked(),
             "bypass_vad": self.check_bypass_vad.isChecked(),
+            "speaker_profiles": self._build_speaker_profile_config(),
             "resample_quality": "soxr_hq",
+        }
+
+    def _build_speaker_profile_config(self):
+        """Config hồ sơ giọng nói (speakers.db) cho lượt pipeline — opt-in tường minh.
+
+        Chỉ tab File truyền key này vào TranscriberPipeline; web service và các
+        luồng khác không truyền → tính năng không bao giờ chạy ở nơi khác.
+        """
+        sec = {}
+        try:
+            if self.main_window and hasattr(self.main_window, "config"):
+                sec = self.main_window.config.get("Speakers", {}) or {}
+        except Exception:
+            sec = {}
+
+        def _bool(key, default):
+            return str(sec.get(key, str(default))).strip().lower() in ("1", "true", "yes", "on")
+
+        if not _bool("enabled", True):
+            return None
+        try:
+            threshold = float(sec.get("match_threshold", 0.55))
+            margin = float(sec.get("match_margin", 0.05))
+        except (TypeError, ValueError):
+            threshold, margin = 0.55, 0.05
+        rec_id = None
+        try:
+            from core.speaker_enroll import compute_recording_id
+            rec_id = compute_recording_id(self.selected_file)
+            # Lưu index recording_id → file gốc để dialog Hồ sơ nghe lại mẫu
+            if rec_id:
+                remember_recording_file(rec_id, os.path.abspath(self.selected_file))
+        except Exception:
+            rec_id = None
+        return {
+            "enabled": True,
+            "db_path": sec.get("db_path", "data/speakers.db"),
+            "auto_label": _bool("auto_label", False),
+            "match_threshold": threshold,
+            "match_margin": margin,
+            "recording_id": rec_id,
         }
 
     def _set_execution_provider(self, value, stage_execution_providers=None):
@@ -2203,6 +2311,9 @@ class FileProcessingTab(QWidget):
         from core.asr_engine import ROVER_MODEL_ID, ROVER_MODEL_IDS
         is_rover = (model_folder_name == ROVER_MODEL_ID)
 
+        # Eliana: engine riêng (core/eliana_engine.py), luồng chuẩn của model
+        is_eliana = str(model_folder_name).lower().startswith("eliana-asr")
+
         if is_rover:
             models_dir = os.path.join(application_path, "models")
             # Kiểm tra cả 2 model tồn tại
@@ -2242,6 +2353,7 @@ class FileProcessingTab(QWidget):
         # Dùng get_config() để tránh duplicate logic và dễ bị desync
         config = self.get_config()
         config["rover_mode"] = is_rover
+        config["asr_engine"] = "eliana" if is_eliana else ""
 
         # Override/thêm các field cần thiết
         config["diarization_threshold"] = self.slider_diarization_threshold.value() / 100.0  # 2 decimal places
@@ -2484,6 +2596,16 @@ class FileProcessingTab(QWidget):
             # Merge overlap segments vào timeline chính với flag overlap=True
             # để UI có thể render + highlight cùng lúc với non-overlap segments.
             self._merge_overlap_segments()
+            # Hồ sơ giọng nói — tên tự nhận diện + cache mẫu cho click-to-save.
+            # setdefault: KHÔNG ghi đè tên người dùng đã sửa thủ công.
+            spd = result_data.get("speaker_profile") or {}
+            self._spk_sample_cache = spd.get("samples") or {}
+            self.speaker_matches = spd.get("matches") or {}
+            self.speaker_profile_recording_id = spd.get("recording_id")
+            for _sid, _nm in (spd.get("names") or {}).items():
+                self.speaker_name_mapping.setdefault(_sid, _nm)
+            for _sid, _cl in (spd.get("colors") or {}).items():
+                self.speaker_colors.setdefault(_sid, _cl)
             timing = result_data.get("timing", {})
             
             # Nếu đang ở mode text-only, map speaker từ segments cũ sang mới
@@ -2822,6 +2944,10 @@ class FileProcessingTab(QWidget):
             self.json_saved = True
             self._clear_speaker_edit_history()
 
+            # File mở lại không có cache mẫu trong RAM → trích nền khi audio sẵn sàng
+            self.speaker_profile_recording_id = None
+            self._maybe_prepare_profile_samples()
+
             print(f"[_load_asr_json] Loaded {len(self.segments)} segments from {json_path}")
             return True
 
@@ -3130,9 +3256,10 @@ class FileProcessingTab(QWidget):
     def _apply_low_confidence_color(self, text, seg_idx, is_highlighted=False):
         """Đổi màu chữ vùng nghi ngờ ASR lỗi.
 
-        Bình thường (nền tối): #DFC8B0 cam kem nhẹ, hơi ấm hơn trắng.
-        Khi highlight (nền vàng): #8B4513 nâu đỏ đậm, tương phản với nền vàng
-        và khác biệt với chữ đen bình thường.
+        Bình thường: low_confidence (cam kem nhạt trên nền tối / ochre đậm trên
+        nền sáng — theo theme).
+        Khi highlight (nền vàng): text_dark — xám #888888 cũ có contrast chỉ
+        ~2.3:1 trên nền vàng #ffd700, gần như không đọc được.
         """
         if seg_idx >= len(self.segments):
             return text
@@ -3140,7 +3267,7 @@ class FileProcessingTab(QWidget):
         if not raw_words:
             return text
 
-        suspect_color = '#888888' if is_highlighted else COLORS.get('low_confidence', '#DFC8B0')
+        suspect_color = COLORS['text_dark'] if is_highlighted else COLORS.get('low_confidence', '#DFC8B0')
 
         # Tìm vị trí từ nghi ngờ
         positions = []
@@ -3550,7 +3677,7 @@ class FileProcessingTab(QWidget):
                     if DEBUG_LOGGING:
                         print(f"[RENDER DEBUG] Block {block_idx}: speaker_id={speaker_id}({type(speaker_id).__name__}), speaker_id_str='{speaker_id_str}', current_speaker='{current_speaker}', display_name='{display_name}', mapping={self.speaker_name_mapping}")
 
-                    spk_color = self.speaker_colors.get(speaker_id_str, COLORS['accent'])
+                    spk_color = speaker_theme_color(self.speaker_colors.get(speaker_id_str, COLORS['accent']))
                     html_content += f"<div style='padding: 4px 10px; background-color: {COLORS['bg_elevated']}; border-left: 3px solid {spk_color}; border-radius: 0 4px 4px 0;'>"
 
                     if self.check_show_speaker_labels.isChecked():
@@ -3631,7 +3758,7 @@ class FileProcessingTab(QWidget):
                 display_name = current_speaker
             display_name_safe = display_name.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
 
-            spk_color = self.speaker_colors.get(speaker_id_str, COLORS['accent'])
+            spk_color = speaker_theme_color(self.speaker_colors.get(speaker_id_str, COLORS['accent']))
             html_content += f"<div style='padding: 4px 10px; background-color: {COLORS['bg_elevated']}; border-left: 3px solid {spk_color}; border-radius: 0 4px 4px 0;'>"
 
             if self.check_show_speaker_labels.isChecked():
@@ -3798,14 +3925,11 @@ class FileProcessingTab(QWidget):
         if not DIARIZATION_AVAILABLE:
             QMessageBox.critical(self.window(), "Lỗi", "Speaker diarization không khả dụng.")
             return
-        
-        # Xóa dữ liệu tên Người nói cũ khi phân đoạn lại (speaker ID có thể thay đổi)
-        self.speaker_name_mapping = {}
-        self.speaker_colors = {}
-        self.block_speaker_names = {}
-        self.custom_speaker_names = set()
-        
-        reply = QMessageBox.question(self.window(), "Xác nhận", 
+
+        # KHÔNG xóa mapping/màu cũ ở đây nữa — chỉ xóa khi chạy mới THÀNH CÔNG
+        # (trong on_diarization_finished). Tránh mất tên khi chạy lỗi/hủy.
+
+        reply = QMessageBox.question(self.window(), "Xác nhận",
                                    "Bạn có chắc chắn muốn chạy lại phân đoạn Người nói?\n"
                                    "Quá trình này có thể mất vài phút.",
                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, 
@@ -3847,7 +3971,17 @@ class FileProcessingTab(QWidget):
     def on_diarization_finished(self, speaker_segments_raw, elapsed_time, merged_segments):
         self.speaker_segments_raw = speaker_segments_raw
         self.has_speaker_diarization = True
-        
+
+        # Speaker ID có thể thay đổi sau phân đoạn lại → chỉ khi chạy THÀNH CÔNG
+        # mới xóa mapping/màu cũ (trước đây bị xóa ngay khi bấm chạy, chạy lỗi là mất tên)
+        self.speaker_name_mapping = {}
+        self.speaker_colors = {}
+        self.block_speaker_names = {}
+        self.custom_speaker_names = set()
+        self.speaker_matches = {}
+        self._spk_sample_cache = {}
+        self._clear_speaker_edit_history()
+
         if merged_segments:
             self.segments = merged_segments
             # Sort segments theo thớigian để đảm bảo index khớp với thứ tự hiển thị
@@ -3896,7 +4030,10 @@ class FileProcessingTab(QWidget):
         
         self.display_raw_speaker_segments(speaker_segments_raw, merged_segments)
         self.render_text_content(immediate=True)
-        
+
+        # Trích mẫu hồ sơ nền (worker) + tự điền tên nếu khớp hồ sơ đã lưu
+        self._maybe_prepare_profile_samples()
+
         self.btn_rerun_diarization.setEnabled(True)
         self.btn_process.setEnabled(True)
         
@@ -4233,11 +4370,30 @@ class FileProcessingTab(QWidget):
                     active_speaker_names.add(seg.get('speaker', 'Người nói 1'))
                     
         current_color = self.speaker_colors.get(speaker_id_str)
-        dialog = SpeakerRenameDialog(speaker_id_int, current_name, active_speaker_names, self, current_color=current_color)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            new_name, apply_to_all, new_color = dialog.get_result()
-            if new_name or new_color:
-                self._push_speaker_undo_state()
+        profile_ctx = self._build_speaker_profile_context(speaker_id_int)
+        dialog = SpeakerRenameDialog(speaker_id_int, current_name, active_speaker_names, self,
+                                     current_color=current_color, profile_context=profile_ctx)
+        self._open_rename_dialog = dialog
+        _accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        self._open_rename_dialog = None
+        if _accepted:
+            if profile_ctx is not None:
+                new_name, apply_to_all, new_color, remember_voice = dialog.get_result_ext()
+            else:
+                new_name, apply_to_all, new_color = dialog.get_result()
+                remember_voice = False
+            # Ghi hồ sơ TRƯỚC khi chụp snapshot undo (snapshot = trạng thái TRƯỚC
+            # thay đổi); gắn profile_write vào snapshot để Ctrl+Z gỡ đúng các mẫu
+            # vừa chèn nếu gán nhầm.
+            profile_write = None
+            if remember_voice and apply_to_all and new_name:
+                profile_write = self._save_speaker_profile_samples(
+                    speaker_id_int, new_name, new_color, profile_ctx)
+            if new_name or new_color or profile_write:
+                pre_state = self._speaker_edit_snapshot()
+                if profile_write:
+                    pre_state['profile_write'] = profile_write
+                self._push_speaker_undo_state(pre_state)
             # Lưu màu (dù có đổi tên hay không)
             if new_color:
                 self.speaker_colors[speaker_id_str] = new_color
@@ -4335,6 +4491,382 @@ class FileProcessingTab(QWidget):
                 # Chỉ đổi màu, không đổi tên → re-render
                 self._mark_speaker_edit_changed()
                 self.render_text_content(immediate=True)
+
+    # ═══════════════════════ Hồ sơ giọng nói (speakers.db) ═══════════════════════
+
+    def _speaker_profile_settings(self):
+        """(sec, enabled, auto_label) từ config.ini [Speakers]."""
+        sec = {}
+        try:
+            if self.main_window and hasattr(self.main_window, "config"):
+                sec = self.main_window.config.get("Speakers", {}) or {}
+        except Exception:
+            sec = {}
+
+        def _bool(key, default):
+            return str(sec.get(key, str(default))).strip().lower() in ("1", "true", "yes", "on")
+
+        return sec, _bool("enabled", True), _bool("auto_label", False)
+
+    def _build_speaker_profile_context(self, speaker_id_int):
+        """Context truyền vào SpeakerRenameDialog (None → dialog giữ nguyên hành vi cũ).
+
+        Nếu người nói này chưa có cửa sổ mẫu hợp lệ (cache rỗng/hết hạn sau
+        chỉnh sửa) mà audio còn truy cập được → tự trích nền CHO RIÊNG người
+        đó thay vì khóa luôn checkbox "Nhớ giọng". sample_status mô tả trạng
+        thái để dialog hiển thị nhãn trung thực."""
+        sec, enabled, _auto = self._speaker_profile_settings()
+        if not enabled:
+            return None
+        try:
+            from core.speaker_profile import get_profile_db
+            db = get_profile_db(sec.get("db_path", "data/speakers.db"))
+        except Exception as e:
+            print(f"[SpeakerProfile] open db failed: {e}")
+            return None
+        match_entry = (getattr(self, "speaker_matches", None) or {}).get(speaker_id_int) or {}
+        windows = self._valid_profile_windows(speaker_id_int)
+        has_samples = bool(windows) and db.writable
+
+        # Trạng thái mẫu cho nhãn checkbox
+        if has_samples:
+            sample_status = "ok"
+        elif not db.writable:
+            sample_status = "db_readonly"
+        elif not getattr(self, "has_speaker_diarization", False):
+            sample_status = "no_diarization"
+        elif self._start_speaker_window_extract(speaker_id_int):
+            sample_status = "extracting"
+        else:
+            sample_status = "no_audio"
+
+        return {
+            "db": db,
+            "db_path": sec.get("db_path", "data/speakers.db"),
+            "suggestion": match_entry.get("suggestion"),
+            "matched_profile_id": match_entry.get("profile_id"),
+            "has_samples": has_samples,
+            "n_samples": len(windows),
+            "sample_status": sample_status,
+            "saved_names": db.saved_names(),
+        }
+
+    def _start_speaker_window_extract(self, speaker_id_int):
+        """Trích nền cửa sổ mẫu CHO MỘT người nói (cache thiếu hoặc hết hạn).
+
+        Khác _maybe_prepare_profile_samples (chạy cả file khi cache rỗng hoàn
+        toàn): chọn đúng segment của người này rồi trích — người nói chỉ có
+        MỘT lượt dài vẫn đủ 1-3 cửa sổ mẫu. Trả True nếu đã/kẹt đang chạy."""
+        _sec, enabled, _auto = self._speaker_profile_settings()
+        if not enabled or not getattr(self, "has_speaker_diarization", False):
+            return False
+        if not getattr(self, "segments", None):
+            return False
+        if speaker_id_int in getattr(self, "_speaker_window_extract_ids", set()):
+            return True  # worker cho người này đang chạy
+        wav = self._playback_cache.get(self.selected_file) if self.selected_file else None
+        if not wav or not os.path.exists(wav):
+            return False
+        spk_segments = [seg for seg in self.segments
+                        if seg.get('speaker_id') == speaker_id_int]
+        if not spk_segments:
+            return False
+        try:
+            from core.speaker_enroll import compute_recording_id
+            rid = compute_recording_id(self.selected_file)
+            if rid:
+                self.speaker_profile_recording_id = rid
+                remember_recording_file(rid, os.path.abspath(self.selected_file))
+        except Exception:
+            pass
+        self._speaker_window_extract_ids.add(speaker_id_int)
+        thread = SpeakerSamplePrepareThread(wav, spk_segments, self)
+        thread.samples_ready.connect(
+            lambda samples, sid=speaker_id_int: self._on_speaker_windows_ready(sid, samples))
+        self._speaker_window_extract_thread = thread  # giữ tham chiếu chống GC
+        thread.start()
+        return True
+
+    def _on_speaker_windows_ready(self, speaker_id_int, samples):
+        """Worker trích mẫu cho 1 người xong → nhập cache + refresh dialog."""
+        ids = getattr(self, "_speaker_window_extract_ids", set())
+        ids.discard(speaker_id_int)
+        items = (samples or {}).get(speaker_id_int) or []
+        if items:
+            # Trích mới thắng cache cũ (cũ có thể lệch vị trí sau chỉnh sửa)
+            self._spk_sample_cache[speaker_id_int] = items
+        dlg = getattr(self, "_open_rename_dialog", None)
+        if (dlg is not None and dlg.isVisible()
+                and dlg.profile_context is not None
+                and dlg.current_speaker_id == speaker_id_int):
+            self._refresh_rename_dialog_profile(dlg)
+
+    def _refresh_rename_dialog_profile(self, dlg):
+        """Cập nhật checkbox "Nhớ giọng" của dialog rename đang mở theo cache."""
+        ctx = dlg.profile_context
+        wins = self._valid_profile_windows(dlg.current_speaker_id)
+        has_samples = bool(wins) and ctx.get("db").writable
+        ctx.update({
+            "has_samples": has_samples,
+            "n_samples": len(wins),
+            "sample_status": "ok" if has_samples else "no_windows",
+        })
+        dlg.update_profile_state(ctx)
+
+    def _valid_profile_windows(self, speaker_id_int):
+        """Lọc cửa sổ mẫu cache: chỉ giữ cửa sổ NẰM TRỌN trong các khoảng audio
+        hiện tại của speaker_id (sau tách/gộp/hoàn tác). Cửa sổ bị đường cắt
+        đi xuyên qua → bị bỏ, không bao giờ lọt giọng A vào hồ sơ B."""
+        cache = getattr(self, "_spk_sample_cache", None) or {}
+        items = cache.get(speaker_id_int) or []
+        if not items:
+            return []
+        intervals = []
+        for seg in self.segments:
+            if seg.get('speaker_id') == speaker_id_int:
+                a = float(seg.get('start', seg.get('start_time', 0)) or 0)
+                b = float(seg.get('end', 0) or 0)
+                if b > a:
+                    intervals.append([a, b])
+        if not intervals:
+            return []
+        # gộp các khoảng liền nhau (cùng speaker, nghỉ ngắn) thành vùng lớn
+        intervals.sort()
+        merged = [intervals[0]]
+        for a, b in intervals[1:]:
+            if a <= merged[-1][1] + 0.6:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        out = []
+        for emb, t0, t1 in items:
+            if t0 is None or t1 is None:
+                continue
+            for a, b in merged:
+                if t0 >= a - 0.05 and t1 <= b + 0.05:
+                    out.append((emb, t0, t1))
+                    break
+        return out
+
+    def _save_speaker_profile_samples(self, speaker_id_int, new_name, new_color, profile_ctx):
+        """Ghi mẫu giọng từ cache vào speakers.db (tức thì, không chạy model).
+
+        Trả về profile_write cho undo, None nếu không ghi được.
+        """
+        db = (profile_ctx or {}).get("db")
+        if db is None or not db.writable:
+            self._show_profile_status("Đã đổi tên · speakers.db chỉ đọc, chưa nhớ giọng")
+            return None
+        windows = self._valid_profile_windows(speaker_id_int)
+        if not windows:
+            self._show_profile_status("Đã đổi tên · chưa đủ mẫu rõ để nhớ giọng")
+            return None
+        from core.speaker_profile import cluster_consistency
+        embs = [w[0] for w in windows]
+        _ok, kept_idx = cluster_consistency(embs)
+        if not _ok:
+            # cụm có 2 nhóm giọng mâu thuẫn (diarization gộp nhầm 2 người)
+            # → không ghi gì, tránh nhiễm hồ sơ
+            kept_idx = []
+        if not kept_idx:
+            self._show_profile_status("Đã đổi tên · cụm giọng không nhất quán, chưa nhớ giọng")
+            return None
+        try:
+            spk = db.create_speaker(new_name, color=new_color)
+            rec_id = getattr(self, "speaker_profile_recording_id", None) or "unknown"
+            payload = [(windows[i][0], rec_id, windows[i][1], windows[i][2]) for i in kept_idx]
+            matched = (profile_ctx or {}).get("matched_profile_id")
+            source = "correction" if matched not in (None, spk["id"]) else "enroll"
+            row_ids = db.add_samples(spk["id"], payload, source=source)
+            self._show_profile_status(
+                f"Đã đổi tên · đã nhớ giọng \"{spk['name']}\" ({len(row_ids)} mẫu)")
+            return {
+                "profile_id": spk["id"],
+                "speaker_name": spk["name"],
+                "row_ids": row_ids,
+                "payloads": payload,
+                "recording_id": rec_id,
+                "db_path": (profile_ctx or {}).get("db_path"),
+            }
+        except Exception as e:
+            print(f"[SpeakerProfile] save samples failed: {e}")
+            self._show_profile_status("Đã đổi tên · lỗi khi lưu hồ sơ giọng")
+            return None
+
+    def _show_profile_status(self, msg):
+        """Trạng thái dạng tooltip nhỏ cạnh con trỏ — không popup, không chặn."""
+        try:
+            # QToolTip thuộc QtWidgets (import từ QtGui cũ là sai, tooltip
+            # không bao giờ hiện)
+            from PyQt6.QtWidgets import QToolTip
+            from PyQt6.QtGui import QCursor
+            QToolTip.showText(QCursor.pos(), msg, self.text_output)
+        except Exception:
+            pass
+        print(f"[SpeakerProfile] {msg}")
+
+    def _maybe_prepare_profile_samples(self):
+        """File mở lại / vừa phân đoạn lại mà chưa có cache → trích nền bằng
+        QThread (UI không chờ). Trả True nếu đã khởi động worker."""
+        _sec, enabled, _auto = self._speaker_profile_settings()
+        if not enabled or getattr(self, "_spk_sample_cache", None):
+            return False
+        if not getattr(self, "has_speaker_diarization", False) or not self.segments:
+            return False
+        wav = self._playback_cache.get(self.selected_file) if self.selected_file else None
+        if not wav or not os.path.exists(wav):
+            return False
+        try:
+            from core.speaker_enroll import compute_recording_id
+            self.speaker_profile_recording_id = compute_recording_id(self.selected_file)
+            if self.speaker_profile_recording_id:
+                remember_recording_file(self.speaker_profile_recording_id,
+                                        os.path.abspath(self.selected_file))
+        except Exception:
+            pass
+        self._profile_prepare_thread = SpeakerSamplePrepareThread(wav, self.segments)
+        self._profile_prepare_thread.samples_ready.connect(self._on_profile_samples_ready)
+        self._profile_prepare_thread.start()
+        return True
+
+    def _on_profile_samples_ready(self, samples):
+        """Worker chuẩn bị mẫu xong → cập nhật cache + tự điền tên nếu chắc."""
+        self._spk_sample_cache = samples or {}
+        force = getattr(self, "_pending_force_match", False)
+        self._pending_force_match = False
+        if not samples:
+            if force:
+                self._show_profile_status("Không trích được mẫu giọng từ audio này")
+            return
+        added = self._auto_label_from_samples(samples, force=force)
+        if added:
+            self._mark_speaker_edit_changed()
+            self.render_text_content(immediate=True)
+            if force:
+                self._show_profile_status(f"Đã nhận diện {added} người từ hồ sơ giọng")
+        # dialog rename đang mở cho người nói thiếu mẫu → cập nhật checkbox
+        dlg = getattr(self, "_open_rename_dialog", None)
+        if dlg is not None and dlg.isVisible() and dlg.profile_context is not None:
+            self._refresh_rename_dialog_profile(dlg)
+
+    def _auto_label_from_samples(self, samples, force=False):
+        """So khớp mẫu với hồ sơ đã lưu. Trả số tên thêm mới vào transcript.
+
+        Luôn tính matches (để dialog gợi ý khi bấm nhãn); chỉ TỰ ĐIỀN tên khi
+        auto_label=True hoặc force=True (nút bấm / xác nhận của người dùng).
+        """
+        _sec, enabled, auto_label = self._speaker_profile_settings()
+        if not enabled or not samples:
+            return 0
+        try:
+            from core.speaker_enroll import (CAMPP_MODEL_PATH, EXTRACT_VERSION,
+                                             auto_label_samples)
+            from core.speaker_profile import (DEFAULT_MATCH_MARGIN,
+                                              DEFAULT_MATCH_THRESHOLD, get_profile_db)
+            db = get_profile_db(_sec.get("db_path", "data/speakers.db"))
+            db.bind_compatibility(CAMPP_MODEL_PATH, EXTRACT_VERSION)
+            try:
+                thr = float(_sec.get("match_threshold", DEFAULT_MATCH_THRESHOLD))
+                mgn = float(_sec.get("match_margin", DEFAULT_MATCH_MARGIN))
+            except (TypeError, ValueError):
+                thr, mgn = DEFAULT_MATCH_THRESHOLD, DEFAULT_MATCH_MARGIN
+            names, colors, matches = auto_label_samples(samples, db, thr, mgn)
+        except Exception as e:
+            print(f"[SpeakerProfile] auto-label failed: {e}")
+            return 0
+        self.speaker_matches = matches
+        if not (auto_label or force):
+            return 0
+        added = 0
+        for sid_str, nm in names.items():
+            if sid_str not in self.speaker_name_mapping:
+                self.speaker_name_mapping[sid_str] = nm
+                added += 1
+        for sid_str, cl in colors.items():
+            self.speaker_colors.setdefault(sid_str, cl)
+        return added
+
+    def apply_speaker_profiles(self):
+        """Nút '🔗 Nhận diện tên': so khớp người nói hiện tại với hồ sơ đã lưu.
+
+        Chưa có phân tách → hộp thoại lỗi. Đã phân tách → hộp thoại xác nhận
+        (kèm tóm tắt số người nói + số hồ sơ) trước khi chạy."""
+        if (not getattr(self, "segments", None)
+                or not getattr(self, "has_speaker_diarization", False)):
+            QMessageBox.warning(
+                self.window(), "Nhận diện tên người nói",
+                "Chưa có kết quả phân tách người nói để nhận diện tên.\n\n"
+                "• Hãy bật 'Phân tách người nói' trong Cấu hình rồi xử lý file\n"
+                "• Hoặc bấm 'Phân đoạn lại' nếu file hiện tại xử lý khi chưa bật")
+            return
+
+        # Đếm người nói hiện có trong transcript
+        speaker_ids = set()
+        for seg in self.segments:
+            sid = self._get_speaker_id_from_segment(seg)
+            if sid not in (None, ""):
+                speaker_ids.add(str(sid))
+        if not speaker_ids:
+            QMessageBox.warning(
+                self.window(), "Nhận diện tên người nói",
+                "Transcript không có thông tin người nói để nhận diện tên.")
+            return
+
+        samples = getattr(self, "_spk_sample_cache", None) or {}
+        if not samples:
+            # chưa có cache (file cũ / vừa load) → chuẩn bị nền rồi tự nhận diện
+            if self._maybe_prepare_profile_samples():
+                self._pending_force_match = True
+                self._show_profile_status("Đang chuẩn bị mẫu giọng để nhận diện…")
+            else:
+                QMessageBox.warning(
+                    self.window(), "Nhận diện tên người nói",
+                    "Chưa có audio/mẫu giọng để so khớp với hồ sơ.\n"
+                    "(File gốc cần còn mở được từ vị trí cũ)")
+            return
+
+        # Đã đủ điều kiện → bảng xác nhận trước khi chạy
+        try:
+            _sec, _enabled, _auto = self._speaker_profile_settings()
+            from core.speaker_profile import get_profile_db
+            db = get_profile_db(_sec.get("db_path", "data/speakers.db"))
+            n_profiles = len(db.list_speakers())
+        except Exception:
+            n_profiles = 0
+        ids_short = ", ".join(sorted(speaker_ids, key=lambda x: (len(x), x))[:8])
+        confirm = QMessageBox.question(
+            self.window(), "Nhận diện tên người nói",
+            f"Chạy nhận diện tên theo hồ sơ giọng đã lưu?\n\n"
+            f"• Transcript hiện tại: {len(speaker_ids)} người nói "
+            f"({ids_short}{'…' if len(speaker_ids) > 8 else ''})\n"
+            f"• Hồ sơ giọng đã lưu: {n_profiles} người\n\n"
+            f"Người nào khớp chắc với hồ sơ sẽ được điền tên. Tên bạn đã đặt\n"
+            f"thủ công trước đó sẽ KHÔNG bị ghi đè.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+
+        added = self._auto_label_from_samples(samples, force=True)
+        if added:
+            self._mark_speaker_edit_changed()
+            self.render_text_content(immediate=True)
+            self._show_profile_status(f"Đã nhận diện {added} người từ hồ sơ giọng")
+        else:
+            self._show_profile_status("Không nhận diện thêm được ai từ hồ sơ giọng "
+                                      "(hoặc đã được điền trước đó)")
+
+    def open_speaker_profiles(self):
+        """Dialog quản lý hồ sơ giọng nói đã lưu."""
+        _sec, _enabled, _auto = self._speaker_profile_settings()
+        try:
+            from core.speaker_profile import get_profile_db
+            db = get_profile_db(_sec.get("db_path", "data/speakers.db"))
+        except Exception as e:
+            QMessageBox.warning(self.window(), "Lỗi", f"Không mở được speakers.db:\n{e}")
+            return
+        dlg = SpeakerProfilesDialog(db, self.window())
+        dlg.exec()
 
     def _get_speaker_id_from_segment(self, segment):
         """Lấy speaker_id từ segment, ưu tiên trướng speaker_id nếu có"""

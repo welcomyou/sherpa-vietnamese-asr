@@ -1,12 +1,25 @@
 # transcriber.py - Thin QThread wrapper around core.asr_engine.TranscriberPipeline
 # Core logic nằm trong core/asr_engine.py
+# Model Eliana chạy engine riêng core/eliana_engine.py (luồng chuẩn của model)
 
 import logging
+import os
+
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from core.asr_engine import TranscriberPipeline
 
 logger = logging.getLogger(__name__)
+
+
+def _use_eliana_engine(model_path, config):
+    """Chọn engine Eliana: theo config['asr_engine'] hoặc tên thư mục model."""
+    if config.get("asr_engine") == "eliana":
+        return True
+    try:
+        return os.path.basename(os.path.normpath(str(model_path))).lower().startswith("eliana")
+    except Exception:
+        return False
 
 
 class TranscriberThread(QThread):
@@ -23,7 +36,12 @@ class TranscriberThread(QThread):
 
     def run(self):
         try:
-            pipeline = TranscriberPipeline(
+            pipeline_cls = TranscriberPipeline
+            if _use_eliana_engine(self.model_path, self.config):
+                from core.eliana_engine import ElianaPipeline
+                pipeline_cls = ElianaPipeline
+
+            pipeline = pipeline_cls(
                 file_path=self.file_path,
                 model_path=self.model_path,
                 config=self.config,

@@ -340,9 +340,11 @@ class QueueManager:
 
             # 3. Gọi core pipeline
             from core.asr_engine import TranscriberPipeline
+            from core.eliana_engine import ELIANA_MODEL_ID
             from core.config import BASE_DIR
 
             model_name = config.get("model", server_config.get("default_asr_model"))
+            is_eliana = str(model_name).lower().startswith("eliana-asr")
 
             # ROVER mode detection
             from core.asr_engine import ROVER_MODEL_ID
@@ -432,13 +434,24 @@ class QueueManager:
 
             logger.info(f"Pipeline config: {pipeline_config}")
 
-            pipeline = TranscriberPipeline(
-                file_path=wav_path,
-                model_path=model_path,
-                config=pipeline_config,
-                progress_callback=self.progress_callback,
-                cancel_check=self.cancel_check,
-            )
+            if is_eliana:
+                # Eliana chạy engine riêng theo luồng chuẩn của model
+                from core.eliana_engine import ElianaPipeline
+                pipeline = ElianaPipeline(
+                    file_path=wav_path,
+                    model_path=model_path,
+                    config=pipeline_config,
+                    progress_callback=self.progress_callback,
+                    cancel_check=self.cancel_check,
+                )
+            else:
+                pipeline = TranscriberPipeline(
+                    file_path=wav_path,
+                    model_path=model_path,
+                    config=pipeline_config,
+                    progress_callback=self.progress_callback,
+                    cancel_check=self.cancel_check,
+                )
 
             result = pipeline.run()
 

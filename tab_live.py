@@ -24,7 +24,7 @@ from core.utils import normalize_vietnamese
 from common import (MicrophoneRecordThread, ClickableTextEdit,
                     SpeakerHotkeyDialog, StreamingASRManager, OnlineStreamingASRManager,
                     SpeakerRenameDialog, SplitSpeakerDialog, SearchWidget,
-                    show_missing_model_dialog)
+                    show_missing_model_dialog, qss_checkbox)
 from core.audio_analyzer import (
     AudioQualityAnalyzer, AnalysisResult, QualityMetrics,
     check_dnsmos_model_exists, DNSMOSDownloader
@@ -253,29 +253,7 @@ class LiveProcessingTab(QWidget):
                 color: {COLORS['text_primary']};
                 selection-background-color: {COLORS['accent']};
             }}
-            QCheckBox {{
-                color: {COLORS['text_secondary']};
-                border: none;
-                spacing: 6px;
-            }}
-            QCheckBox::indicator {{
-                width: 14px;
-                height: 14px;
-                border: 1.5px solid {COLORS['border_light']};
-                border-radius: 3px;
-                background-color: {COLORS['bg_input']};
-            }}
-            QCheckBox::indicator:hover {{
-                border-color: {COLORS['accent']};
-            }}
-            QCheckBox::indicator:checked {{
-                background-color: {COLORS['accent']};
-                border-color: {COLORS['accent']};
-            }}
-            QCheckBox::indicator:disabled {{
-                background-color: {COLORS['bg_dark']};
-                border-color: {COLORS['border']};
-            }}
+            {qss_checkbox()}
         """)
         
         form_config = QFormLayout(self.config_content)
@@ -1491,7 +1469,7 @@ class LiveProcessingTab(QWidget):
         self.is_recording = False
         self._set_record_button_idle(resume=self._has_resumable_recording_session())
         self.status_label.setText("⏸️ Đã tạm dừng ghi âm. Bấm 'Ghi âm tiếp' để tiếp tục hoặc 'Kết thúc' để dừng hẳn.")
-        self.status_label.setStyleSheet(f"color: {COLORS['warning']};")
+        self.status_label.setStyleSheet(f"color: {COLORS['warning_text']};")
         
         if self.record_thread:
             self.record_thread.stop()

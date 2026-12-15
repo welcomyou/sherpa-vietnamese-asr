@@ -4,6 +4,7 @@
 import os
 import re
 import json
+import tempfile
 import numpy as np
 
 # === Import business logic từ core/ ===
@@ -33,8 +34,9 @@ from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                              QLabel, QPushButton, QFileDialog, QProgressBar, QTextEdit,
                              QComboBox, QSlider, QCheckBox, QGroupBox, QFormLayout, QMessageBox,
                              QFrame, QStyle, QTabWidget, QToolButton, QLineEdit, QDialog,
-                             QMenu, QListWidget, QRadioButton, QInputDialog, QCompleter)
-from PyQt6.QtCore import Qt, QMimeData, pyqtSignal, QUrl, QTime, QTimer, QThread
+                             QMenu, QListWidget, QListWidgetItem, QRadioButton, QInputDialog,
+                             QCompleter, QSplitter, QStackedWidget)
+from PyQt6.QtCore import Qt, QMimeData, pyqtSignal, QUrl, QTime, QTimer, QThread, QPointF
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QTextCursor, QTextBlockFormat, QColor, QTextCharFormat, QPalette
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QAudioSource, QMediaDevices, QAudioFormat
 
@@ -386,15 +388,194 @@ SPEAKER_COLOR_PALETTE = [
     '#90A4AE',  # Xám xanh
 ]
 
+# Biến thể ĐẬM của palette (cùng thứ tự) — dùng làm màu CHỮ khi theme SÁNG.
+# Palette gốc là tông pastel Material-300 hợp nền tối; trên nền trắng/xám sáng
+# thì vàng #FFD54F, cam #FFB74D... gần như tàng hình (contrast ~1.4:1).
+SPEAKER_COLOR_PALETTE_LIGHT = [
+    '#0277BD',  # xanh dương
+    '#2E7D32',  # xanh lá
+    '#E65100',  # cam
+    '#C62828',  # đỏ
+    '#8E24AA',  # tím
+    '#B08800',  # vàng đậm (đọc được trên nền sáng)
+    '#00838F',  # cyan
+    '#C2185B',  # hồng
+    '#6D4C41',  # nâu
+    '#455A64',  # xám xanh
+]
+
+
+def speaker_theme_color(hex_color):
+    """Màu tên người nói phù hợp theme hiện tại.
+
+    Màu lưu trong speakers.db luôn là màu gốc (palette pastel). Khi render,
+    theme sáng map sang biến thể đậm tương ứng để chữ đọc được; màu lạ
+    (không nằm trong palette) tự làm đậm dần cho tới khi đủ tối.
+    """
+    if not hex_color:
+        return COLORS['accent']
+    from core.config import CURRENT_THEME
+    if CURRENT_THEME != 'light':
+        return hex_color
+    try:
+        idx = [c.lower() for c in SPEAKER_COLOR_PALETTE].index(str(hex_color).strip().lower())
+        return SPEAKER_COLOR_PALETTE_LIGHT[idx]
+    except ValueError:
+        pass
+    qcol = QColor(hex_color)
+    if not qcol.isValid():
+        return COLORS['accent']
+    while qcol.lightness() > 140:
+        qcol = qcol.darker(115)
+    return qcol.name()
+
+
+# === Index recording_id → file gốc (để nghe lại mẫu giọng) ===
+# speakers.db chỉ lưu recording_id (hash của path+size), không lưu đường dẫn.
+# Mỗi lần tab File tính recording_id cho một file, ghi vào index JSON này;
+# dialog Hồ sơ tra ngược để tìm file gốc cho nút Nghe.
+RECORDINGS_INDEX_PATH = os.path.join(BASE_DIR, 'data', 'recordings.json')
+
+
+def remember_recording_file(recording_id, path):
+    """Ghi mapping recording_id → đường dẫn file âm thanh gốc."""
+    if not recording_id or not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(RECORDINGS_INDEX_PATH), exist_ok=True)
+        try:
+            with open(RECORDINGS_INDEX_PATH, 'r', encoding='utf-8') as f:
+                mapping = json.load(f)
+        except (OSError, ValueError):
+            mapping = {}
+        if mapping.get(recording_id) == path:
+            return
+        mapping[recording_id] = path
+        # Giữ tối đa 200 mục gần nhất (đủ dùng, tránh phình file)
+        if len(mapping) > 200:
+            for k in list(mapping.keys())[:-200]:
+                mapping.pop(k, None)
+        with open(RECORDINGS_INDEX_PATH, 'w', encoding='utf-8') as f:
+            json.dump(mapping, f, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
+
+
+def find_recording_file(recording_id):
+    """Tra file gốc theo recording_id. Trả None nếu không có hoặc file đã mất."""
+    if not recording_id:
+        return None
+    try:
+        with open(RECORDINGS_INDEX_PATH, 'r', encoding='utf-8') as f:
+            path = json.load(f).get(recording_id)
+    except (OSError, ValueError):
+        return None
+    if path and os.path.exists(path):
+        return path
+    return None
+
+
+# === QSS checkbox dùng chung ===
+# Style ::indicator:checked bằng background-color đơn thuần cho ra Ô VUÔNG ĐẶC
+# (đổ đầy màu, không có dấu tích). Muốn hiện dấu ✓ phải gắn image. Tạo ảnh PNG
+# một lần trong temp rồi tham chiếu qua image: url(...) — PNG thay vì SVG để
+# không phụ thuộc plugin qsvg của Qt.
+_check_icon_cache = {}
+
+
+def _checkbox_icon_path(disabled=False):
+    """Tạo (một lần) ảnh dấu ✓ trong suốt cho checkbox, trả về đường dẫn."""
+    key = 'disabled' if disabled else 'normal'
+    if key in _check_icon_cache:
+        return _check_icon_cache[key]
+    from PyQt6.QtGui import QPixmap, QPainter, QPen
+
+    if disabled:
+        stroke = QColor(255, 255, 255, 170)  # trắng mờ trên nền xám disabled
+    else:
+        stroke = QColor(255, 255, 255)
+
+    def _draw(size):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # Nét dày theo tỉ lệ để dấu ✓ cân với ô 14px lẫn bản @2x
+        pen = QPen(stroke, size * 0.16)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        s = size / 14.0
+        p.drawPolyline([
+            QPointF(3.0 * s, 7.4 * s),
+            QPointF(6.0 * s, 10.3 * s),
+            QPointF(11.2 * s, 3.9 * s),
+        ])
+        p.end()
+        return pm
+
+    # Tên KHÔNG bắt đầu bằng "asr_" để tránh bị cleanup_temp_files() xóa
+    # mỗi lần khởi động app.
+    path = os.path.join(tempfile.gettempdir(), f'ui_checkbox_{key}.png')
+    try:
+        _draw(14).save(path, 'PNG')
+        # Bản @2x cho màn HiDPI (Qt tự chọn khi devicePixelRatio = 2)
+        _draw(28).save(os.path.join(tempfile.gettempdir(), f'ui_checkbox_{key}@2x.png'), 'PNG')
+    except OSError:
+        pass
+    _check_icon_cache[key] = path.replace('\\', '/')
+    return _check_icon_cache[key]
+
+
+def qss_checkbox(text_color=None, indicator_size=14):
+    """QSS QCheckBox dùng chung: ô trống bo góc khi chưa chọn, nền accent +
+    dấu ✓ trắng khi đã chọn (không còn ô vuông đặc như style cũ)."""
+    icon = _checkbox_icon_path(False)
+    icon_disabled = _checkbox_icon_path(True)
+    tc = text_color or COLORS['text_secondary']
+    return f"""
+        QCheckBox {{ color: {tc}; border: none; spacing: 6px; }}
+        QCheckBox::indicator {{
+            width: {indicator_size}px; height: {indicator_size}px;
+            border: 1.5px solid {COLORS['border_light']};
+            border-radius: 3px;
+            background-color: {COLORS['bg_input']};
+        }}
+        QCheckBox::indicator:hover {{
+            border-color: {COLORS['accent']};
+            background-color: {COLORS['bg_elevated']};
+        }}
+        QCheckBox::indicator:checked {{
+            background-color: {COLORS['accent']};
+            border-color: {COLORS['accent']};
+            image: url('{icon}');
+        }}
+        QCheckBox::indicator:disabled {{
+            background-color: {COLORS['bg_dark']};
+            border-color: {COLORS['border']};
+        }}
+        QCheckBox::indicator:checked:disabled {{
+            background-color: {COLORS['border']};
+            border-color: {COLORS['border']};
+            image: url('{icon_disabled}');
+        }}
+    """
+
 
 class SpeakerRenameDialog(QDialog):
     """Dialog để đổi tên người nói"""
 
-    def __init__(self, current_speaker_id, current_name, custom_names, parent=None, current_color=None):
+    def __init__(self, current_speaker_id, current_name, custom_names, parent=None,
+                 current_color=None, profile_context=None):
         super().__init__(parent)
         self.setWindowTitle("Đổi tên người nói")
-        self.setFixedSize(400, 420)
+        # Không còn fixed 400x420 — cho giãn khi xuất hiện dòng gợi ý hồ sơ
+        self.setMinimumSize(400, 420)
         self.selected_color = current_color
+        # profile_context: dict của tab File (None ở tab Live → dialog như cũ):
+        #   {suggestion, has_samples, n_samples, saved_names}
+        self.profile_context = profile_context
+        self.remember_voice = False
         self.setStyleSheet(f"""
             QDialog {{ background-color: {COLORS['bg_dark']}; }}
             QLabel {{ color: {COLORS['text_primary']}; font-size: 13px; }}
@@ -433,19 +614,39 @@ class SpeakerRenameDialog(QDialog):
         self.name_input.setPlaceholderText("Nhập tên mới...")
         layout.addWidget(self.name_input)
 
+        # ── Hồ sơ giọng nói (speakers.db) — chỉ khi tab File truyền context ──
+        if self.profile_context:
+            suggestion = self.profile_context.get("suggestion")
+            if suggestion:
+                sug_label = QLabel(
+                    f"💡 Gợi ý theo hồ sơ: <b>{suggestion}</b> "
+                    f"<span style='color:{COLORS['text_secondary']}'>— bấm để dùng</span>")
+                sug_label.setCursor(Qt.CursorShape.PointingHandCursor)
+                sug_label.mousePressEvent = lambda ev, s=suggestion: self.name_input.setText(s)
+                layout.addWidget(sug_label)
+
+            self.remember_checkbox = QCheckBox()
+            # Style riêng: dialog chỉ style QLabel/QLineEdit → checkbox mặc định
+            # rendering native (chữ đen trên nền tối ở dark theme, ô check đậm full).
+            self.remember_checkbox.setStyleSheet(qss_checkbox(text_color=COLORS['text_primary']))
+            self.update_profile_state(self.profile_context)
+            layout.addWidget(self.remember_checkbox)
+
         # Color picker
         color_label = QLabel("Màu tên:")
         layout.addWidget(color_label)
         color_layout = QHBoxLayout()
         color_layout.setSpacing(4)
         self.color_buttons = []
+        ring = COLORS['text_primary']  # ring màu trắng bị chìm trên nền sáng
         for color in SPEAKER_COLOR_PALETTE:
             btn = QPushButton()
             btn.setFixedSize(28, 28)
             is_selected = (self.selected_color == color)
+            selected_border = f'3px solid {ring}'
             btn.setStyleSheet(f"""
-                QPushButton {{ background-color: {color}; border: {'3px solid white' if is_selected else f'2px solid {COLORS["border"]}'}; border-radius: 14px; }}
-                QPushButton:hover {{ border: 2px solid white; }}
+                QPushButton {{ background-color: {color}; border: {selected_border if is_selected else f'2px solid {COLORS["border"]}'}; border-radius: 14px; }}
+                QPushButton:hover {{ border: 2px solid {ring}; }}
             """)
             btn.clicked.connect(lambda checked, c=color: self.on_color_selected(c))
             color_layout.addWidget(btn)
@@ -490,6 +691,55 @@ class SpeakerRenameDialog(QDialog):
 
         self.name_input.textChanged.connect(self.on_input_changed)
 
+    def update_profile_state(self, ctx):
+        """Cập nhật checkbox "Nhớ giọng" theo trạng thái mẫu từ tab File.
+
+        Nhãn phản ánh ĐÚNG lý do khi chưa nhớ được giọng thay vì chung chung
+        "chưa đủ mẫu rõ":
+        - ok            → có N cửa sổ mẫu, tick sẵn, enable
+        - extracting    → đang trích mẫu nền cho người này (worker CAM++)
+        - db_readonly   → speakers.db chỉ đọc, không ghi được
+        - no_diarization→ file chưa có phân tách người nói
+        - no_audio      → không tìm thấy audio để trích mẫu
+        - no_windows    → trích xong nhưng không được cửa sổ nào (lượt quá
+          ngắn <2s hoặc toàn bộ chèn lấn nhau)
+        """
+        if not hasattr(self, "remember_checkbox"):
+            return
+        has_samples = bool((ctx or {}).get("has_samples"))
+        n_samples = int((ctx or {}).get("n_samples") or 0)
+        status = (ctx or {}).get("sample_status") or ("ok" if has_samples else "no_windows")
+        labels = {
+            "extracting": "💾 Nhớ giọng cho lần sau (đang trích mẫu…)",
+            "db_readonly": "💾 Nhớ giọng cho lần sau (speakers.db chỉ đọc)",
+            "no_diarization": "💾 Nhớ giọng cho lần sau (chưa phân tách người nói)",
+            "no_audio": "💾 Nhớ giọng cho lần sau (không có audio để trích mẫu)",
+            "no_windows": "💾 Nhớ giọng cho lần sau (lượt nói quá ngắn để trích mẫu)",
+        }
+        label = (f"💾 Nhớ giọng cho lần sau ({n_samples} mẫu)" if has_samples
+                 else labels.get(status, "💾 Nhớ giọng cho lần sau (chưa đủ mẫu rõ)"))
+        self.remember_checkbox.setText(label)
+        self.remember_checkbox.setChecked(has_samples)
+        self.remember_checkbox.setEnabled(has_samples)
+        tooltip = ("Lưu đặc trưng giọng của người nói này vào speakers.db\n"
+                   "để tự động nhận diện ở các lần dịch file sau")
+        if status == "extracting":
+            tooltip = ("Đang trích vector CAM++ từ audio của người nói này.\n"
+                       "Checkbox sẽ bật lên khi trích xong (~vài giây).")
+        elif status == "no_windows":
+            tooltip = ("Người này không có lượt nói nào đủ dài (≥2 giây)\n"
+                       "hoặc lượt nói bị chèn lấn — không trích được mẫu rõ ràng.")
+        elif status == "no_audio":
+            tooltip = ("Không tìm thấy audio 16kHz cache của file hiện tại.\n"
+                       "Hãy xử lý lại file để trích mẫu giọng.")
+        elif status == "db_readonly":
+            tooltip = ("speakers.db đang ở chế độ chỉ đọc (không tương thích)\n"
+                       "— chỉ xem được, không lưu mẫu mới.")
+        elif status == "no_diarization":
+            tooltip = ("Bật 'Phân tách người nói' rồi xử lý lại file\n"
+                       "để có dữ liệu giọng nói của từng người.")
+        self.remember_checkbox.setToolTip(tooltip)
+
     def _update_buttons(self):
         has_change = bool(self.name_input.text().strip()) or self.selected_color is not None
         self.btn_apply_all.setEnabled(has_change)
@@ -501,11 +751,13 @@ class SpeakerRenameDialog(QDialog):
     def on_color_selected(self, color):
         self.selected_color = color
         self._update_buttons()
+        ring = COLORS['text_primary']
         for btn, c in self.color_buttons:
             is_selected = (c == color)
+            selected_border = f'3px solid {ring}'
             btn.setStyleSheet(f"""
-                QPushButton {{ background-color: {c}; border: {'3px solid white' if is_selected else f'2px solid {COLORS["border"]}'}; border-radius: 14px; }}
-                QPushButton:hover {{ border: 2px solid white; }}
+                QPushButton {{ background-color: {c}; border: {selected_border if is_selected else f'2px solid {COLORS["border"]}'}; border-radius: 14px; }}
+                QPushButton:hover {{ border: 2px solid {ring}; }}
             """)
 
     def on_name_selected(self, item):
@@ -514,6 +766,8 @@ class SpeakerRenameDialog(QDialog):
     def on_apply_all(self):
         self.selected_name = self.name_input.text().strip()
         self.apply_to_all = True
+        if self.profile_context is not None:
+            self.remember_voice = self.remember_checkbox.isChecked()
         self.accept()
 
     def on_select_only(self):
@@ -523,6 +777,413 @@ class SpeakerRenameDialog(QDialog):
 
     def get_result(self):
         return self.selected_name, self.apply_to_all, self.selected_color
+
+    def get_result_ext(self):
+        """Bản 4-giá trị khi có profile_context: (name, apply_all, color, remember_voice)."""
+        return self.selected_name, self.apply_to_all, self.selected_color, self.remember_voice
+
+
+class SpeakerProfilesDialog(QDialog):
+    """Quản lý hồ sơ giọng nói đã lưu (speakers.db): đổi tên, xóa, xem/xóa mẫu, xuất DB."""
+
+    def __init__(self, db, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("👤 Hồ sơ giọng nói")
+        self.setMinimumSize(600, 520)
+        self.resize(720, 560)
+        self.db = db
+        self.current_speaker_id = None
+        self.setStyleSheet(f"""
+            QDialog {{ background-color: {COLORS['bg_dark']}; }}
+            QLabel {{ color: {COLORS['text_primary']}; font-size: 13px; background: transparent; }}
+            QLabel#dialogTitle {{ font-size: 15px; font-weight: bold; }}
+            QLabel#dialogSubtitle {{ font-size: 12px; color: {COLORS['text_secondary']}; }}
+            QLabel#paneLabel {{ font-size: 12px; font-weight: bold; color: {COLORS['text_secondary']}; }}
+            QLabel#emptyHint {{ font-size: 12px; font-style: italic; color: {COLORS['text_secondary']}; }}
+            QListWidget {{
+                background-color: {COLORS['bg_card']};
+                color: {COLORS['text_primary']};
+                border: 1px solid {COLORS['border']};
+                border-radius: 6px;
+                padding: 4px;
+                font-size: 13px;
+                outline: 0;
+            }}
+            QListWidget::item {{ padding: 7px 9px; border-radius: 4px; margin: 1px 2px; }}
+            /* :hover PHẢI khai báo color tường minh — không có thì Qt render
+               chữ trắng/mặc định trên nền hover sáng → chữ chìm mất */
+            QListWidget::item:hover {{ background-color: {COLORS['bg_elevated']}; color: {COLORS['text_primary']}; }}
+            QListWidget::item:selected {{ background-color: {COLORS['accent']}; color: white; }}
+            QListWidget::item:selected:hover {{ background-color: {COLORS['accent_hover']}; color: white; }}
+            /* Handle splitter cũ render thành cột ĐEN to — vẽ thành vạch mảnh
+               ở giữa với vùng hover rộng để dễ kéo đổi tỉ lệ */
+            QSplitter::handle:horizontal {{
+                width: 6px;
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                    stop:0 rgba(0,0,0,0), stop:0.46 {COLORS['border']}, stop:0.54 {COLORS['border']}, stop:1 rgba(0,0,0,0));
+            }}
+            QSplitter::handle:horizontal:hover {{
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                    stop:0 rgba(0,0,0,0), stop:0.42 {COLORS['accent']}, stop:0.58 {COLORS['accent']}, stop:1 rgba(0,0,0,0));
+            }}
+            QPushButton {{ background-color: {COLORS['accent']}; color: white; border: none; border-radius: 4px; padding: 8px 16px; font-size: 13px; font-weight: bold; }}
+            QPushButton:hover {{ background-color: {COLORS['accent_hover']}; }}
+            QPushButton:disabled {{ background-color: {COLORS['border']}; color: {COLORS['text_secondary']}; }}
+            QPushButton#cancelBtn {{ background-color: {COLORS['bg_card']}; color: {COLORS['text_primary']}; border: 1px solid {COLORS['border']}; }}
+            QPushButton#cancelBtn:hover {{ background-color: {COLORS['border']}; }}
+            QPushButton#secondaryBtn {{ background-color: {COLORS['bg_card']}; color: {COLORS['text_primary']}; border: 1px solid {COLORS['border']}; }}
+            QPushButton#secondaryBtn:hover {{ background-color: {COLORS['border']}; }}
+        """)
+        self.init_ui()
+        self.refresh()
+
+    def init_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.setContentsMargins(18, 16, 18, 16)
+
+        # ── Header: tiêu đề + mô tả ngắn, kẻ ngang phân tách ──
+        title = QLabel("👤 Hồ sơ giọng nói")
+        title.setObjectName("dialogTitle")
+        layout.addWidget(title)
+        subtitle = QLabel("Người nói đã nhớ giọng (speakers.db) — tự nhận diện ở các lần dịch file sau")
+        subtitle.setObjectName("dialogSubtitle")
+        subtitle.setWordWrap(True)
+        layout.addWidget(subtitle)
+
+        header_sep = QFrame()
+        header_sep.setFixedHeight(1)
+        header_sep.setStyleSheet(f"background-color: {COLORS['border']}; border: none;")
+        layout.addWidget(header_sep)
+
+        self.warn_label = QLabel("")
+        self.warn_label.setWordWrap(True)
+        # Cam pastel hardcode cũ (#FFB74D) gần như chìm trên nền sáng → dùng
+        # warning_text theo theme (đủ tương phản cả light lẫn dark)
+        self.warn_label.setStyleSheet(f"color: {COLORS['warning_text']}; font-size: 12px;")
+        self.warn_label.hide()
+        layout.addWidget(self.warn_label)
+
+        # Hai view TRÁI-PHẢI: trái = danh sách người nói, phải = mẫu giọng của
+        # người đang chọn (QSplitter cho phép kéo đổi tỉ lệ hai bên)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(6)
+
+        # ── Trái: người nói ──
+        left_pane = QWidget()
+        left_layout = QVBoxLayout(left_pane)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(6)
+        speakers_label = QLabel("NGƯỜI NÓI")
+        speakers_label.setObjectName("paneLabel")
+        left_layout.addWidget(speakers_label)
+        self.speakers_list = QListWidget()
+        self.speakers_list.itemSelectionChanged.connect(self.on_speaker_selected)
+        self.speakers_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.speakers_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_layout.addWidget(self.speakers_list, stretch=1)
+
+        btn_row1 = QHBoxLayout()
+        self.btn_rename = QPushButton("📝 Đổi tên")
+        self.btn_rename.setObjectName("secondaryBtn")
+        self.btn_rename.setToolTip("Đổi tên hiển thị cho người nói này")
+        self.btn_rename.clicked.connect(self.rename_selected)
+        self.btn_delete = QPushButton("🗑 Xóa hồ sơ")
+        self.btn_delete.setObjectName("secondaryBtn")
+        self.btn_delete.setToolTip("Xóa hồ sơ cùng toàn bộ mẫu giọng đã lưu")
+        self.btn_delete.clicked.connect(self.delete_selected)
+        btn_row1.addWidget(self.btn_rename)
+        btn_row1.addWidget(self.btn_delete)
+        left_layout.addLayout(btn_row1)
+        splitter.addWidget(left_pane)
+
+        # ── Phải: mẫu giọng của người đang chọn ──
+        right_pane = QWidget()
+        right_layout = QVBoxLayout(right_pane)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(6)
+        self.samples_label = QLabel("MẪU GIỌNG")
+        self.samples_label.setObjectName("paneLabel")
+        right_layout.addWidget(self.samples_label)
+
+        # Stack 2 trang: placeholder khi trống / danh sách mẫu khi có chọn
+        self.samples_stack = QStackedWidget()
+        empty_page = QWidget()
+        empty_layout = QVBoxLayout(empty_page)
+        empty_layout.addStretch()
+        self.samples_empty_hint = QLabel("← Chọn một người nói để xem mẫu giọng")
+        self.samples_empty_hint.setObjectName("emptyHint")
+        self.samples_empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.samples_empty_hint.setWordWrap(True)
+        empty_layout.addWidget(self.samples_empty_hint)
+        empty_layout.addStretch()
+        self.samples_stack.addWidget(empty_page)      # index 0 — trống
+        self.samples_list = QListWidget()
+        self.samples_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.samples_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.samples_list.itemDoubleClicked.connect(self._on_sample_double_clicked)
+        self.samples_stack.addWidget(self.samples_list)  # index 1 — có mẫu
+        right_layout.addWidget(self.samples_stack, stretch=1)
+
+        btn_row2 = QHBoxLayout()
+        self.btn_play_sample = QPushButton("▶ Nghe mẫu")
+        self.btn_play_sample.setObjectName("secondaryBtn")
+        self.btn_play_sample.setToolTip(
+            "Nghe lại đúng đoạn audio của mẫu giọng này.\n"
+            "Cần file gốc còn nằm ở đường dẫn đã xử lý trên máy.")
+        self.btn_play_sample.setEnabled(False)
+        self.btn_play_sample.clicked.connect(self._on_play_clicked)
+        btn_row2.addWidget(self.btn_play_sample)
+        self.btn_del_sample = QPushButton("❌ Xóa mẫu đã chọn")
+        self.btn_del_sample.setObjectName("secondaryBtn")
+        self.btn_del_sample.clicked.connect(self.delete_selected_sample)
+        self.btn_del_sample.setEnabled(False)
+        btn_row2.addWidget(self.btn_del_sample)
+        btn_row2.addStretch()
+        right_layout.addLayout(btn_row2)
+        splitter.addWidget(right_pane)
+
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 3)
+        splitter.setSizes([260, 380])
+        layout.addWidget(splitter, stretch=1)
+
+        btn_row3 = QHBoxLayout()
+        btn_export = QPushButton("📤 Xuất speakers.db…")
+        btn_export.setToolTip("Tạo bản sao speakers.db bằng SQLite backup API — "
+                              "chép được sang thư mục/máy khác ngay cả khi app đang mở")
+        btn_export.clicked.connect(self.export_db)
+        btn_close = QPushButton("Đóng")
+        btn_close.setObjectName("cancelBtn")
+        btn_close.clicked.connect(self.reject)
+        btn_row3.addWidget(btn_export)
+        btn_row3.addStretch()
+        btn_row3.addWidget(btn_close)
+        layout.addLayout(btn_row3)
+
+        # ── Player nghe lại mẫu giọng (ngắn t_start → t_end) ──
+        self._player = QMediaPlayer()
+        self._audio_out = QAudioOutput()
+        self._player.setAudioOutput(self._audio_out)
+        self._player.mediaStatusChanged.connect(self._on_media_status)
+        self._player.errorOccurred.connect(self._on_player_error)
+        self._stop_timer = QTimer(self)
+        self._stop_timer.setSingleShot(True)
+        self._stop_timer.timeout.connect(self._stop_playback)
+        self._pending_seek_ms = None
+        self._pending_play_ms = 0
+        self._playing_row = -1
+
+    # ── Nghe lại mẫu giọng ──
+
+    def _on_play_clicked(self):
+        row = self.samples_list.currentRow()
+        if row < 0:
+            return
+        if row == self._playing_row:
+            self._stop_playback()
+            return
+        self._play_row(row)
+
+    def _on_sample_double_clicked(self, item):
+        row = self.samples_list.row(item)
+        if row < 0:
+            return
+        if row == self._playing_row:
+            self._stop_playback()
+            return
+        self._play_row(row)
+
+    def _play_row(self, row):
+        item = self.samples_list.item(row)
+        if item is None:
+            return
+        recording_id = item.data(Qt.ItemDataRole.UserRole + 1)
+        t_start = float(item.data(Qt.ItemDataRole.UserRole + 2) or 0.0)
+        t_end = float(item.data(Qt.ItemDataRole.UserRole + 3) or 0.0)
+        path = find_recording_file(recording_id)
+        if not path:
+            from PyQt6.QtWidgets import QToolTip
+            from PyQt6.QtGui import QCursor
+            QToolTip.showText(
+                QCursor.pos(),
+                "Không tìm thấy file âm thanh gốc của mẫu này trên máy\n"
+                "(file đã bị xóa/di chuyển, hoặc mẫu từ máy khác).",
+                self.samples_list)
+            return
+        dur_ms = max(300, int((t_end - t_start) * 1000))
+        self._stop_timer.stop()
+        self._set_playing_row(row)
+        url = QUrl.fromLocalFile(path)
+        if self._player.source() != url:
+            # setSource mới → hẹn LoadedMedia rồi seek tới t_start và play
+            self._pending_seek_ms = int(t_start * 1000)
+            self._pending_play_ms = dur_ms
+            self._player.stop()
+            self._player.setSource(url)
+        else:
+            self._player.setPosition(int(t_start * 1000))
+            self._player.play()
+            self._stop_timer.start(dur_ms + 300)
+
+    def _stop_playback(self):
+        self._stop_timer.stop()
+        self._pending_seek_ms = None
+        self._player.stop()
+        self._set_playing_row(-1)
+
+    def _set_playing_row(self, row):
+        if 0 <= self._playing_row < self.samples_list.count():
+            old = self.samples_list.item(self._playing_row)
+            if old is not None and old.text().startswith("▶ "):
+                old.setText(old.text()[2:])
+        self._playing_row = row
+        if row >= 0:
+            item = self.samples_list.item(row)
+            if item is not None and not item.text().startswith("▶ "):
+                item.setText("▶ " + item.text())
+        self.btn_play_sample.setText("⏹ Dừng" if row >= 0 else "▶ Nghe mẫu")
+
+    def _on_media_status(self, status):
+        if (status == QMediaPlayer.MediaStatus.LoadedMedia
+                and self._pending_seek_ms is not None):
+            self._player.setPosition(self._pending_seek_ms)
+            self._player.play()
+            self._stop_timer.start(self._pending_play_ms + 300)
+            self._pending_seek_ms = None
+
+    def _on_player_error(self, error, error_string):
+        from PyQt6.QtWidgets import QToolTip
+        from PyQt6.QtGui import QCursor
+        QToolTip.showText(QCursor.pos(),
+                          f"Không phát được audio: {error_string or error}",
+                          self.samples_list)
+        self._set_playing_row(-1)
+
+    def reject(self):
+        # Đóng dialog → dừng audio đang phát
+        self._stop_playback()
+        super().reject()
+
+    def _update_samples_view(self):
+        """Hiện placeholder khi danh sách mẫu trống, thay vì ô trắng trơn."""
+        empty = self.samples_list.count() == 0
+        self.samples_stack.setCurrentIndex(0 if empty else 1)
+        if empty:
+            if self.current_speaker_id is None:
+                self.samples_empty_hint.setText("← Chọn một người nói để xem mẫu giọng")
+            else:
+                self.samples_empty_hint.setText("Người này chưa có mẫu giọng nào")
+
+    def refresh(self):
+        if not self.db.writable:
+            self.warn_label.setText(f"⚠ DB ở chế độ chỉ đọc: {self.db.incompatible_reason}. "
+                                    f"Vẫn xem/xuất được; không nhận diện hay thêm mẫu mới.")
+            self.warn_label.show()
+        self.speakers_list.clear()
+        for spk in self.db.list_speakers():
+            item_text = f"{spk['name']}  —  {spk['n']} mẫu"
+            if spk.get("color"):
+                item_text = f"●  {item_text}"
+            item = QListWidgetItem(item_text)
+            if spk.get("color"):
+                from PyQt6.QtGui import QColor as _QColor
+                item.setForeground(_QColor(speaker_theme_color(spk["color"])))
+            item.setData(Qt.ItemDataRole.UserRole, spk["id"])
+            self.speakers_list.addItem(item)
+        self.current_speaker_id = None
+        self.samples_list.clear()
+        self.samples_label.setText("MẪU GIỌNG")
+        self._update_samples_view()
+        self._update_buttons()
+
+    def _selected_speaker_id(self):
+        item = self.speakers_list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def on_speaker_selected(self):
+        self.current_speaker_id = self._selected_speaker_id()
+        self.samples_list.clear()
+        self._stop_playback()  # đổi người nói → dừng audio đang nghe
+        if self.current_speaker_id is None:
+            self.samples_label.setText("MẪU GIỌNG")
+            self._update_samples_view()
+            self._update_buttons()
+            return
+        samples = self.db.list_samples(self.current_speaker_id)
+        name = self.speakers_list.currentItem().text().split("—")[0].strip("● ")
+        self.samples_label.setText(f"MẪU GIỌNG — {name} ({len(samples)})")
+        for s in samples:
+            dur = (s["t_end"] or 0) - (s["t_start"] or 0)
+            txt = (f"#{s['id']} · bản ghi {s['recording_id'] or '?'} · "
+                   f"{s['t_start']:.1f}s → {s['t_end']:.1f}s ({dur:.1f}s) · {s['source']}")
+            item = QListWidgetItem(txt)
+            item.setData(Qt.ItemDataRole.UserRole, s["id"])
+            # Roles phụ cho nút Nghe: recording_id + khoảng thời gian mẫu
+            item.setData(Qt.ItemDataRole.UserRole + 1, s.get("recording_id"))
+            item.setData(Qt.ItemDataRole.UserRole + 2, s.get("t_start") or 0.0)
+            item.setData(Qt.ItemDataRole.UserRole + 3, s.get("t_end") or 0.0)
+            item.setToolTip(txt + "\n\nNhấn đúp để nghe đoạn này")
+            self.samples_list.addItem(item)
+        self._update_samples_view()
+        self._update_buttons()
+
+    def _update_buttons(self):
+        has_spk = self.current_speaker_id is not None
+        self.btn_rename.setEnabled(has_spk)
+        self.btn_delete.setEnabled(has_spk)
+        has_sample = self.samples_list.currentRow() >= 0
+        self.btn_del_sample.setEnabled(has_sample)
+        self.btn_play_sample.setEnabled(has_sample)
+
+    def rename_selected(self):
+        spk_id = self._selected_speaker_id()
+        if spk_id is None:
+            return
+        current = next((s["name"] for s in self.db.list_speakers() if s["id"] == spk_id), "")
+        new_name, ok = QInputDialog.getText(self, "Đổi tên hồ sơ", "Tên mới:", text=current)
+        if ok and new_name.strip():
+            try:
+                self.db.update_speaker(spk_id, name=new_name.strip())
+                self.refresh()
+            except Exception as e:
+                QMessageBox.warning(self, "Lỗi", f"Không đổi được tên:\n{e}")
+
+    def delete_selected(self):
+        spk_id = self._selected_speaker_id()
+        if spk_id is None:
+            return
+        name = next((s["name"] for s in self.db.list_speakers() if s["id"] == spk_id), "?")
+        reply = QMessageBox.question(
+            self, "Xóa hồ sơ",
+            f"Xóa hồ sơ \"{name}\" cùng toàn bộ mẫu giọng?\n"
+            f"Người này sẽ không còn được tự nhận diện ở các lần dịch sau.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if reply == QMessageBox.StandardButton.Yes:
+            self.db.delete_speaker(spk_id)
+            self.refresh()
+
+    def delete_selected_sample(self):
+        item = self.samples_list.currentItem()
+        if item is None or self.current_speaker_id is None:
+            return
+        self.db.remove_sample_ids([item.data(Qt.ItemDataRole.UserRole)])
+        self.on_speaker_selected()
+
+    def export_db(self):
+        default_name = os.path.join(BASE_DIR, "speakers_backup.db")
+        path, _ = QFileDialog.getSaveFileName(self, "Xuất speakers.db",
+                                              default_name, "SQLite DB (*.db)")
+        if not path:
+            return
+        try:
+            self.db.export_to(path)
+            QMessageBox.information(self, "Đã xuất",
+                                    f"Đã xuất bản sao speakers.db ra:\n{path}")
+        except Exception as e:
+            QMessageBox.warning(self, "Lỗi", f"Không xuất được DB:\n{e}")
 
 
 class SpeakerHotkeyDialog(QDialog):

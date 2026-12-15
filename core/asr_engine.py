@@ -2,6 +2,7 @@
 # Copy of core/asr_engine.py with sherpa_onnx replaced by onnxruntime
 # KHÔNG import PyQt6 - pure Python, dùng callback thay signal
 
+import ctypes
 import logging
 import math
 import os
@@ -35,6 +36,38 @@ OVERLAP_SAMPLES = int(OVERLAP_SEC * 16000)
 MAX_OVERLAP_WORDS = 100
 FUZZY_MATCH_THRESHOLD = 0.8
 MIN_MATCH_RATIO = 0.5
+
+# An toàn cuối chống bad allocation trong encoder: tensor attention [heads, T', T']
+# tăng theo BÌNH PHƯƠNG số frame. Pipeline chốt chunk logic ≤32s (+3s overlap
+# → ≤35s audio thực ⇒ ~3501 frame). Nếu vẫn vượt (chunking lỗi, caller feed
+# audio dài — vd. decode toàn audio của 1 speaker), decode_chunk tự chia nhỏ.
+MAX_DECODE_FRAMES = 4000  # ~40s @ 10ms/frame
+
+
+def system_commit_status():
+    """(committed_MB, limit_MB, avail_MB) — Committed/CommitLimit của hệ thống.
+
+    'In use' trong Task Manager là RAM vật lý; riêng mức COMMIT mới quyết định
+    std::bad_alloc. Dùng cho log khi decode chunk lỗi.
+    """
+    try:
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        st = _MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(st)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return None
+        return ((st.ullTotalPageFile - st.ullAvailPageFile) / 1e6,
+                st.ullTotalPageFile / 1e6,
+                st.ullAvailPageFile / 1e6)
+    except Exception:
+        return None
 
 
 # =============================================================================
@@ -529,9 +562,15 @@ def find_silent_regions(audio_data, sample_rate=16000, threshold=0.01, min_silen
     if num_frames == 0:
         return []
 
-    trimmed = audio_data[:num_frames * frame_length]
-    frames = trimmed.reshape(num_frames, frame_length)
-    energies = np.sqrt(np.mean(frames ** 2, axis=1))
+    # RMS tính theo block: frames**2 trên toàn file dài tạo mảng tạm ~0.5×audio
+    # (file 3h50m => ~886MB spike). Block nhỏ giữ nguyên kết quả, spike vô hình.
+    energies = np.empty(num_frames, dtype=np.float32)
+    BLOCK_FRAMES = 100_000  # 100k frame × 160 mẫu × 4B ≈ 64MB tạm/block
+    for b0 in range(0, num_frames, BLOCK_FRAMES):
+        b1 = min(num_frames, b0 + BLOCK_FRAMES)
+        blk = audio_data[b0 * frame_length:b1 * frame_length] \
+            .reshape(b1 - b0, frame_length)
+        energies[b0:b1] = np.sqrt(np.mean(blk ** 2, axis=1))
 
     is_silent = energies < threshold
     min_frames = int(min_silence_duration / 0.01)
@@ -564,7 +603,14 @@ def find_best_split_point(target_sample, total_samples, silent_regions, search_w
 
     for silent_start, silent_end in silent_regions:
         if silent_end >= search_start and silent_start <= search_end:
-            mid_silent = (silent_start + silent_end) // 2
+            # Chỉ lấy midpoint phần GIAO của vùng im lặng với cửa sổ tìm kiếm.
+            # Vùng im lặng dài (nghỉ họp vài phút) chỉ cần chạm cửa sổ ±2s:
+            # lấy midpoint cả vùng sẽ kéo điểm cắt đi hàng phút => chunk
+            # hàng phút => attention [heads, T', T'] phình theo bình phương
+            # (hàng chục GB) => bad allocation trên máy ít RAM trống.
+            lo = max(silent_start, search_start)
+            hi = min(silent_end, search_end)
+            mid_silent = (lo + hi) // 2
             distance = abs(mid_silent - target_sample)
             if distance < best_distance:
                 best_distance = distance
@@ -1008,6 +1054,7 @@ def create_recognizer(model_path, cpu_threads=4, max_active_paths=8,
         'max_active_paths': max_active_paths,
         'model_path': model_path, 'dec_cache': {},
         'context_graph': context_graph,
+        'threads': Z,
         'provider_info': provider_info,
     }
 
@@ -1220,9 +1267,37 @@ def decode_chunk(recognizer, audio_chunk, time_offset=0.0, precomputed_features=
     if features.shape[0] == 0:
         return []
 
+    # An toàn cuối chống bad allocation attention (tensor O(T²)): nếu input
+    # vượt MAX_DECODE_FRAMES — chunking pipeline đã lỗi hoặc caller feed audio
+    # dài (vd. decode cả audio của 1 speaker trong diarization) — tự chia nhỏ
+    # từ audio. Kiểm tra cả đường precomputed_features. Cắt cứng không overlap
+    # (không sinh từ trùng), timestamp bảo toàn qua time_offset từng mảnh.
+    if features.shape[0] > MAX_DECODE_FRAMES:
+        logger.warning(
+            "[DecodeGuard] %.1fs audio -> %d frames > %d tại offset %.1fs — tự chia decode",
+            len(audio_chunk) / 16000.0, features.shape[0], MAX_DECODE_FRAMES, time_offset)
+        words = []
+        piece_samples = int(30.0 * 16000)
+        for ps in range(0, len(audio_chunk), piece_samples):
+            words.extend(decode_chunk(recognizer, audio_chunk[ps:ps + piece_samples],
+                                      time_offset + ps / 16000.0))
+        return words
+
     # Beam search decode (returns emit_logits for 1-pass entropy)
-    token_ids, frames, ys_log_probs_list, T, emit_logits = _ort_beam_search(
-        recognizer, features, beam_size)
+    try:
+        token_ids, frames, ys_log_probs_list, T, emit_logits = _ort_beam_search(
+            recognizer, features, beam_size)
+    except Exception as e:
+        commit = system_commit_status()
+        commit_str = (f", commit={commit[0]:.0f}/{commit[1]:.0f}MB (còn {commit[2]:.0f}MB)"
+                      if commit else "")
+        logger.error(
+            "[DecodeChunk] Lỗi decode tại offset %.1fs: audio %.1fs (%d frames), "
+            "threads=%s, beam=%d%s — %s: %s",
+            time_offset, len(audio_chunk) / 16000.0, features.shape[0],
+            recognizer.get('threads'), beam_size, commit_str,
+            type(e).__name__, str(e)[:300])
+        raise
 
     if not token_ids:
         return []
@@ -2146,6 +2221,9 @@ class TranscriberPipeline:
                 best_split = find_best_split_point(target, concat_total, concat_silent_regions)
                 if best_split <= current_pos + 20 * 16000:
                     best_split = target
+                # Chốt an toàn trên đoạn LOGIC ≤32s: sau khi cộng 3s overlap đầu
+                # chunk, audio thực vào encoder luôn ≤35s (~3501 frame).
+                best_split = min(best_split, current_pos + int(32 * 16000))
                 segment_boundaries.append(best_split)
                 current_pos = best_split
             segment_boundaries.append(concat_total)
@@ -2189,6 +2267,9 @@ class TranscriberPipeline:
                 best_split = find_best_split_point(target, total_samples, silent_regions)
                 if best_split <= current_pos + 20 * 16000:
                     best_split = target
+                # Chốt an toàn trên đoạn LOGIC ≤32s: sau khi cộng 3s overlap đầu
+                # chunk, audio thực vào encoder luôn ≤35s (~3501 frame).
+                best_split = min(best_split, current_pos + int(32 * 16000))
                 segment_boundaries.append(best_split)
                 current_pos = best_split
             segment_boundaries.append(total_samples)
@@ -2274,6 +2355,9 @@ class TranscriberPipeline:
                 # No HT: split cores evenly between 2 workers
                 # 8C: 4+4, 6C: 3+3, 4C: 2+2
                 worker_threads = max(2, _PHYS // 2)
+            # Tôn trọng cấu hình người dùng: không tự nâng số luồng vượt mức
+            # đã chọn trên UI (worker_threads chỉ được phép giảm, không tăng).
+            worker_threads = max(1, min(worker_threads, cpu_threads))
 
             # Resolve model paths for worker creation
             if is_rover:
@@ -2839,6 +2923,66 @@ class TranscriberPipeline:
                             logger.error(f"[OverlapSep] Overlap separation FAILED: {_ov_err}")
                             logger.error(traceback.format_exc())
                             self._overlap_segments = []
+
+                    # ═══════════════════════════════════════════════════════
+                    # Hồ sơ giọng nói (speakers.db) — trích vector CAM++ cho
+                    # TỪNG người nói sau diarization, khi audio còn trong RAM
+                    # (trước `del audio` phía dưới). Opt-in qua
+                    # config["speaker_profiles"] — web/live mặc định không bật.
+                    # Lỗi ở đây KHÔNG được làm hỏng phiên dịch.
+                    # ═══════════════════════════════════════════════════════
+                    self._speaker_profile_data = None
+                    _prof_cfg = self.config.get("speaker_profiles") or {}
+                    if _prof_cfg.get("enabled") and raw_segments:
+                        try:
+                            import uuid as _uuid
+
+                            from core.speaker_enroll import (CAMPP_MODEL_PATH,
+                                                             EXTRACT_VERSION,
+                                                             auto_label_samples,
+                                                             extract_speaker_samples,
+                                                             release_session)
+                            from core.speaker_profile import (DEFAULT_MATCH_MARGIN,
+                                                              DEFAULT_MATCH_THRESHOLD,
+                                                              get_profile_db)
+
+                            # Lấy overlap regions từ backend bất chấp flag
+                            # overlap_separation (mẫu hồ sơ phải sạch).
+                            _prof_diar = locals().get('diarizer_3d') or locals().get('diarizer')
+                            _prof_overlap = []
+                            if _prof_diar is not None and hasattr(_prof_diar, 'overlap_regions'):
+                                _prof_overlap = list(_prof_diar.overlap_regions or [])
+
+                            rec_id = _prof_cfg.get("recording_id") or str(_uuid.uuid4())
+                            samples = extract_speaker_samples(
+                                audio, raw_segments, _prof_overlap,
+                                num_threads=self.config.get("cpu_threads", 4),
+                                reuse_session=getattr(_prof_diar, 'emb_sess', None),
+                            )
+
+                            names_auto, colors_auto, matches = {}, {}, {}
+                            if _prof_cfg.get("auto_label") and samples:
+                                _pdb = get_profile_db(_prof_cfg.get("db_path"))
+                                _pdb.bind_compatibility(CAMPP_MODEL_PATH, EXTRACT_VERSION)
+                                names_auto, colors_auto, matches = auto_label_samples(
+                                    samples, _pdb,
+                                    float(_prof_cfg.get("match_threshold",
+                                                        DEFAULT_MATCH_THRESHOLD)),
+                                    float(_prof_cfg.get("match_margin",
+                                                        DEFAULT_MATCH_MARGIN)))
+
+                            self._speaker_profile_data = {
+                                "recording_id": rec_id,
+                                "samples": samples,
+                                "names": names_auto,
+                                "colors": colors_auto,
+                                "matches": matches,
+                            }
+                            if effective_save_ram:
+                                release_session()
+                        except Exception as _sp_err:
+                            logger.warning(f"[SpeakerProfile] enrollment skipped: {_sp_err}")
+                            self._speaker_profile_data = None
 
                     if effective_save_ram:
                         clear_model_cache("diarizer")
@@ -3450,6 +3594,15 @@ class TranscriberPipeline:
             # downstream cũ bỏ qua field này không ảnh hưởng.
             "overlap_segments": getattr(self, "_overlap_segments", []) or [],
         }
+
+        # Hồ sơ giọng nói — tên tự nhận diện + matches + samples (chỉ trong RAM,
+        # không serialize vào .asr.json ngoài các key tên/màu phía trên).
+        # Additive: web/service cũ bỏ qua field này an toàn.
+        _spd = getattr(self, "_speaker_profile_data", None)
+        if _spd:
+            result_data["speaker_names"] = dict(_spd.get("names") or {})
+            result_data["speaker_colors"] = dict(_spd.get("colors") or {})
+            result_data["speaker_profile"] = _spd
 
         logger.info(f"TRANSCRIPTION COMPLETED: {len(full_text)} chars, "
                     f"{len(final_segments)} segments, "

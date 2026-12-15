@@ -122,9 +122,27 @@ class MainWindow(QMainWindow):
         # Áp dụng theme TRƯỚC init_ui — stylesheet đọc COLORS tại lúc tạo widget
         theme = self.config['Appearance'].get('theme', 'dark') if 'Appearance' in self.config else 'dark'
         apply_theme(theme)
+        self._apply_tooltip_theme()
 
         self.init_ui()
         self.apply_config()
+
+    def _apply_tooltip_theme(self):
+        """Style tooltip toàn cục theo theme.
+
+        Mặc định Qt render tooltip bằng palette hệ thống (nền gần màu nền app,
+        chữ cùng tông) → chú thích khi hover bị chìm. Rule chỉ khớp QToolTip,
+        các widget không style khác vẫn render native như cũ.
+        """
+        QApplication.instance().setStyleSheet(f"""
+            QToolTip {{
+                background-color: {COLORS['bg_card']};
+                color: {COLORS['text_primary']};
+                border: 1px solid {COLORS['border_light']};
+                padding: 5px 8px;
+                font-size: 12px;
+            }}
+        """)
 
     def _resize_for_primary_screen(self):
         """Cap client size and center the window before the native frame exists."""
@@ -235,6 +253,15 @@ class MainWindow(QMainWindow):
             config['Appearance'] = {
                 'theme': 'dark',
             }
+            config['Speakers'] = {
+                'enabled': 'True',          # bật tính năng hồ sơ giọng nói
+                'db_path': 'data/speakers.db',
+                # auto-label: tự điền tên người nói đã có trong speakers.db
+                'auto_label': 'True',
+                'match_threshold': '0.55',
+                'match_margin': '0.05',
+                'max_samples_per_speaker': '30',
+            }
             self.save_config(config)
 
         # Migrate old config format (single Settings section) to new format
@@ -290,6 +317,15 @@ class MainWindow(QMainWindow):
             }
         if 'Appearance' not in config:
             config['Appearance'] = {'theme': 'dark'}
+        if 'Speakers' not in config:
+            config['Speakers'] = {
+                'enabled': 'True',
+                'db_path': 'data/speakers.db',
+                'auto_label': 'True',
+                'match_threshold': '0.55',
+                'match_margin': '0.05',
+                'max_samples_per_speaker': '30',
+            }
 
         return config
 
@@ -814,31 +850,37 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(20, 20, 20, 20)
         
         # Tiêu đề
-        title = QLabel("<h2 style='color: #007bff; margin-bottom: 10px;'>sherpa-vietnamese-asr</h2>")
+        title = QLabel(f"<h2 style='color: {COLORS['accent']}; margin-bottom: 10px;'>sherpa-vietnamese-asr</h2>")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title)
-        
-        # Nội dung chính
+
+        # Nội dung chính — màu theo theme (bản hardcode #cccccc/#ffd700 cũ
+        # gần như tàng hình trên nền sáng)
         from core.version import get_version
         app_version = get_version()
+        body_color = COLORS['text_secondary']
+        heading_color = COLORS['success']
+        # Khối giấy phép: chữ primary + viền/tint highlight, đọc được cả 2 theme
+        license_color = COLORS['text_primary']
+        license_border = COLORS['highlight']
 
         content_text = f"""
-<p style='color: #cccccc; margin: 8px 0;'><b>Thiết kế:</b> Nguyễn Hồng Quân<br>
+<p style='color: {body_color}; margin: 8px 0;'><b>Thiết kế:</b> Nguyễn Hồng Quân<br>
 nhquan.thanhuy@tphcm.gov.vn — 098.558.3555<br>
 Chuyên viên Phòng Chuyển đổi số - Cơ yếu,<br>
 Văn phòng Thành ủy Thành phố Hồ Chí Minh.</p>
 
-<p style='color: #cccccc; margin: 8px 0;'><b>Lập trình:</b> Claude và những người bạn</p>
+<p style='color: {body_color}; margin: 8px 0;'><b>Lập trình:</b> Claude và những người bạn</p>
 
-<p style='color: #cccccc; margin: 8px 0;'><b>Phiên bản:</b> {app_version}</p>
+<p style='color: {body_color}; margin: 8px 0;'><b>Phiên bản:</b> {app_version}</p>
 
-<p style='color: #ffd700; margin: 15px 0; font-weight: bold; text-align: center;'>
+<p style='color: {license_color}; background-color: rgba(255,215,0,10%); border: 1px solid {license_border}; border-radius: 6px; padding: 10px 12px; margin: 15px 0; font-weight: bold; text-align: center;'>
 PHẦN MỀM SỬ DỤNG TRONG MÔI TRƯỜNG GIÁO DỤC, HÀNH CHÍNH CÔNG, TỔ CHỨC ĐẢNG, ĐOÀN THỂ.<br>
 KHÔNG SỬ DỤNG CHO MỤC ĐÍCH THƯƠNG MẠI.
 </p>
 
-<p style='color: #28a745; margin: 10px 0; font-weight: bold;'>CHỨC NĂNG:</p>
-<p style='color: #cccccc; margin: 5px 0;'>
+<p style='color: {heading_color}; margin: 10px 0; font-weight: bold;'>CHỨC NĂNG:</p>
+<p style='color: {body_color}; margin: 5px 0;'>
 • Chuyển ghi âm thành văn bản tiếng Việt (offline)<br>
 • 3 model ASR: Zipformer 30M, 68M, ROVER<br>
 • Phân tách người nói: Pyannote Community-1, Senko CAM++<br>
@@ -849,8 +891,8 @@ KHÔNG SỬ DỤNG CHO MỤC ĐÍCH THƯƠNG MẠI.
 • Đánh giá chất lượng âm thanh (DNSMOS)
 </p>
 
-<p style='color: #28a745; margin: 10px 0; font-weight: bold;'>CÔNG NGHỆ:</p>
-<ul style='color: #cccccc; margin: 5px 0; padding-left: 20px;'>
+<p style='color: {heading_color}; margin: 10px 0; font-weight: bold;'>CÔNG NGHỆ:</p>
+<ul style='color: {body_color}; margin: 5px 0; padding-left: 20px;'>
 <li><b>ASR:</b> Sherpa-ONNX, Zipformer RNN-T (30M + 68M)</li>
 <li><b>Diarization:</b> Pyannote Community-1 + Senko CAM++ (Pure ONNX Runtime)</li>
 <li><b>Dấu câu:</b> ViBERT-capu (ONNX)</li>

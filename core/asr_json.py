@@ -30,6 +30,7 @@ def serialize_segments(segments, speaker_name_mapping=None, speaker_colors=None,
 
     json_segments = []
     current_speaker = None
+    current_speaker_id = None
 
     for i, seg in enumerate(segments):
         speaker = seg.get('speaker', '')
@@ -41,15 +42,21 @@ def serialize_segments(segments, speaker_name_mapping=None, speaker_colors=None,
         if sid_str in speaker_name_mapping:
             display_name = speaker_name_mapping[sid_str]
 
-        # Add speaker separator when speaker changes
-        if display_name != current_speaker and display_name:
+        sid_int = int(speaker_id) if isinstance(speaker_id, (int, float)) or (isinstance(speaker_id, str) and speaker_id.isdigit()) else speaker_id
+
+        # Add speaker separator when speaker changes.
+        # Đổi cả theo speaker_id: hai cụm ID khác nhau nhưng trùng tên hiển thị
+        # (vd cùng được nhận diện là "A") vẫn phải giữ ranh giới khi lưu/mở lại,
+        # nếu không reader sẽ gộp cả hai thành ID của cụm đầu.
+        if (display_name != current_speaker or sid_int != current_speaker_id) and display_name:
             json_segments.append({
                 'type': 'speaker',
                 'speaker': display_name,
-                'speaker_id': int(speaker_id) if isinstance(speaker_id, (int, float)) or (isinstance(speaker_id, str) and speaker_id.isdigit()) else speaker_id,
+                'speaker_id': sid_int,
                 'start_time': seg.get('start', seg.get('start_time', 0))
             })
             current_speaker = display_name
+            current_speaker_id = sid_int
 
         # Clean partials
         clean_partials = []
