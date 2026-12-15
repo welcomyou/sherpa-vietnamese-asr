@@ -28,3 +28,7 @@
 *.mp3 binary
 *.onnx binary
 *.zip binary
+
+# Model assets: SHA-256-pinned build inputs (prepare_offline_build.py verify).
+# Bytes phải byte-exact với pin — cấm mọi chuyển đổi EOL.
+build-portable/model-assets/** binary
