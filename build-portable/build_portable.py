@@ -53,7 +53,10 @@ DIST_DIR = PROJECT_ROOT / "dist" / f"sherpa-vietnamese-asr-{_VERSION}"
 BUILD_DIR = PROJECT_ROOT / "build"
 FFMPEG_ZIP_URL = os.environ.get(
     "FFMPEG_ZIP_URL",
-    "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-8.0.1-essentials_build.zip",
+    # gyan.dev gỡ file package 8.0.1 khỏi /packages/ (404) — dùng mirror GitHub
+    # releases chính chủ của Gyan (giữ vĩnh viễn), bytes giống hệt nên
+    # FFMPEG_ZIP_SHA256 không đổi.
+    "https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/ffmpeg-8.0.1-essentials_build.zip",
 )
 FFMPEG_ZIP_SHA256 = "e2aaeaa0fdbc397d4794828086424d4aaa2102cef1fb6874f6ffd29c0b88b673"
 FFMPEG_LOCAL_SHA256 = {
