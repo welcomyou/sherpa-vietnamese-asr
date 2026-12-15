@@ -17,6 +17,12 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).parent.absolute()
 PROJECT_ROOT = SCRIPT_DIR.parent
 
+# File asset nhỏ (tokens.txt / bpe.model / silero onnx) commit thẳng trong repo.
+# Upstream từng hỏng CI 2 lần: hynt/Zipformer-30M-* xóa tokens.txt khỏi repo,
+# silero-vad master thay binary (SHA mismatch). Asset ở đây được SHA-pinned qua
+# integrity_files/sha256 — không thể vượt qua supply-chain check.
+ASSETS_DIR = SCRIPT_DIR / "model-assets"
+
 # Model configurations
 MODELS_CONFIG = {
     # ASR Models
@@ -209,9 +215,10 @@ MODELS_CONFIG = {
     },
 
     # Silero VAD (dùng bởi 3dspeaker_campp diarization)
+    # Upstream snakers4 master thay binary → tải URL không còn khớp SHA pin.
+    # File đúng (SHA-pinned) commit trong repo, copy từ model-assets/.
     "silero_vad": {
-        "type": "direct_download",
-        "url": "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad_16k_op15.onnx",
+        "type": "repo_asset",
         "local_dir": "silero-vad",
         "description": "Silero VAD 16kHz ONNX (1.3MB)",
         "check_file": "silero_vad_16k_op15.onnx",
@@ -294,7 +301,7 @@ def _verify_existing_model(model_id: str, config: dict, models_dir: Path) -> Non
     if config["type"] == "huggingface":
         _require_security_keys(model_id, config, "integrity_files")
         _verify_integrity_files(model_id, base_dir, config["integrity_files"])
-    elif config["type"] in {"huggingface_file", "direct_download", "manual_local"}:
+    elif config["type"] in {"huggingface_file", "direct_download", "manual_local", "repo_asset"}:
         _require_security_keys(model_id, config, "sha256")
         _verify_sha256(check_path, config["sha256"], f"{model_id}:{config['check_file']}")
     elif config["type"] == "github_tar":
@@ -320,6 +327,25 @@ def check_model_exists(model_id: str) -> bool:
         return False
 
 
+def _overlay_repo_assets(config: dict, local_path: Path) -> None:
+    """Đè file asset commit trong repo (nếu có) lên bản tải từ HF.
+
+    Dùng cho các file nhỏ upstream đã xóa khỏi HF (tokens.txt, bpe.model).
+    Sau khi đè, integrity_files vẫn verify SHA-256 — không bỏ qua supply chain.
+    """
+    asset_dir = ASSETS_DIR / config["local_dir"]
+    if not asset_dir.is_dir():
+        return
+    import shutil
+    for f in sorted(asset_dir.iterdir()):
+        if not f.is_file():
+            continue
+        target = local_path / f.name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(f), str(target))
+        print(f"   [asset] dùng bản commit trong repo: {f.name}")
+
+
 def download_huggingface_model(model_id: str) -> bool:
     """Tải model từ HuggingFace (snapshot download)"""
     config = MODELS_CONFIG[model_id]
@@ -340,6 +366,7 @@ def download_huggingface_model(model_id: str) -> bool:
             revision=config['revision'],
             allow_patterns=sorted(config["integrity_files"].keys()),
         )
+        _overlay_repo_assets(config, local_path)
         _verify_integrity_files(model_id, local_path, config["integrity_files"])
         print(f"✅ Đã tải xong {model_id}")
         return True
@@ -562,6 +589,36 @@ def download_direct(model_id: str) -> bool:
         return False
 
 
+def download_repo_asset(model_id: str) -> bool:
+    """Copy model file commit sẵn trong repo (build-portable/model-assets/).
+
+    Kênh supply-chain an toàn nhất: file đi qua git, SHA-256 được pin trong
+    MODELS_CONFIG và verify sau khi copy.
+    """
+    config = MODELS_CONFIG[model_id]
+    src_dir = ASSETS_DIR / config["local_dir"]
+    dst_dir = PROJECT_ROOT / "models" / config["local_dir"]
+
+    try:
+        _require_security_keys(model_id, config, "sha256")
+        src_file = src_dir / config["check_file"]
+        if not src_file.is_file():
+            print(f"❌ {model_id}: thiếu asset trong repo: {src_file}")
+            return False
+        print(f"\n📥 Copy {model_id} từ model-assets/...")
+        print(f"   {config['description']}")
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        import shutil
+        dst_path = dst_dir / config["check_file"]
+        shutil.copy2(str(src_file), str(dst_path))
+        _verify_sha256(dst_path, config["sha256"], f"{model_id}:{config['check_file']}")
+        print(f"✅ Đã copy asset {model_id}")
+        return True
+    except Exception as e:
+        print(f"❌ Lỗi khi copy asset {model_id}: {e}")
+        return False
+
+
 def download_model(model_id: str) -> bool:
     """Tải model theo loại"""
     config = MODELS_CONFIG[model_id]
@@ -574,6 +631,8 @@ def download_model(model_id: str) -> bool:
         return download_github_tar(model_id)
     elif config["type"] == "direct_download":
         return download_direct(model_id)
+    elif config["type"] == "repo_asset":
+        return download_repo_asset(model_id)
     elif config["type"] == "manual_local":
         print(f"❌ {model_id}: secure auto-download chưa được cấu hình.")
         print(f"   {config.get('manual_source_hint', 'Vendor model thủ công trước khi build.')}")
